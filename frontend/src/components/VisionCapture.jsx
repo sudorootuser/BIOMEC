@@ -1,221 +1,419 @@
-import { useRef, useEffect, useState } from 'react';
-import Webcam from 'react-webcam';
-import * as faceapi from 'face-api.js';
-import { 
-  FaceLandmarker, 
-  PoseLandmarker, 
+import { useRef, useEffect, useState } from "react";
+import Webcam from "react-webcam";
+import * as faceapi from "face-api.js";
+import {
+  FaceLandmarker,
+  PoseLandmarker,
   FilesetResolver,
-  DrawingUtils 
-} from '@mediapipe/tasks-vision';
-import { saveSession, getSession, getAllSessions } from '../db';
-import SessionDashboard from './SessionDashboard';
+  DrawingUtils,
+} from "@mediapipe/tasks-vision";
+import {
+  saveSession,
+  getSession,
+  getAllSessions,
+  deleteSession,
+  deleteAllSessions,
+} from "../db";
+import SessionDashboard from "./SessionDashboard";
+import MetricLegend from "./MetricLegend";
 
-import { calculateAllFaceMetrics } from '../utils/faceMetrics';
-import { calculateAllPostureMetrics } from '../utils/postureMetrics';
-import { getTimestamp, getDuration } from '../utils/timeUtils';
-import { 
-  calculateVariance, 
-  calculateMean, 
+// Utilidades existentes
+import { calculateAllFaceMetrics } from "../utils/faceMetrics";
+import { calculateAllPostureMetrics } from "../utils/postureMetrics";
+import { calculateAllBodyMetrics } from "../utils/bodyMetrics";
+import { getTimestamp, getDuration } from "../utils/timeUtils";
+import {
+  calculateVariance,
+  calculateMean,
   calculateRange,
-  countBlinks, 
-  calculateBlinkRate, 
+  countBlinks,
+  calculateBlinkRate,
   calculateBlinkIrregularity,
-  processEmotionSequence 
-} from '../utils/temporalStats';
+  processEmotionSequence,
+} from "../utils/temporalStats";
+
+// Utilidades de precisión
+import {
+  calculateActionUnits,
+  interpretActionUnits,
+} from "../utils/actionUnits";
+import {
+  calculateAllGazeMetrics,
+  calculateIrisPosition,
+} from "../utils/gazeTracking";
+import { calculateFacialSymmetry } from "../utils/symmetryScore";
+import {
+  ExponentialSmoothing,
+  validateFaceQuality,
+} from "../utils/precisionUtils";
+
+// Utilidades de calibración
+import {
+  hasCalibrationProfile,
+  loadCalibrationProfile,
+  clearCalibrationProfile,
+} from "../utils/calibrationStorage";
+import { applyCalibration } from "../utils/normalizationUtils";
+import CalibrationWizard from "./CalibrationWizard";
+
+const ANALYSIS_MODES = {
+  FACIAL: "facial",
+  BODY: "body",
+  BOTH: "both",
+};
 
 const VisionCapture = () => {
   const webcamRef = useRef(null);
   const canvasRef = useRef(null);
-  
+
   const faceLandmarkerRef = useRef(null);
   const poseLandmarkerRef = useRef(null);
   const drawingUtilsRef = useRef(null);
   const animationFrameRef = useRef(null);
   const isRunningRef = useRef(false);
-  
+
   const [isCapturing, setIsCapturing] = useState(false);
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [captureProgress, setCaptureProgress] = useState(0);
   const [sessions, setSessions] = useState([]);
   const [selectedSession, setSelectedSession] = useState(null);
-  
+  const [faceQuality, setFaceQuality] = useState({
+    valid: false,
+    reason: "Esperando detección...",
+  });
+  const [showCalibration, setShowCalibration] = useState(false);
+  const [isCalibrated, setIsCalibrated] = useState(hasCalibrationProfile());
+  const [analysisMode, setAnalysisMode] = useState(ANALYSIS_MODES.BOTH);
+  const [deleteConfirm, setDeleteConfirm] = useState(null); // { type: 'all' | 'single', id }
+
   const framesRef = useRef([]);
   const captureIntervalRef = useRef(null);
-  
+
   const earSequenceRef = useRef([]);
   const headTiltSequenceRef = useRef([]);
-  const headPoseSequenceRef = useRef({ yaw: [], pitch: [], roll: [] });
   const forwardHeadSequenceRef = useRef([]);
+  const headPoseSequenceRef = useRef({ yaw: [], pitch: [], roll: [] });
   const smileSequenceRef = useRef([]);
   const browTensionSequenceRef = useRef([]);
   const mouthOpenSequenceRef = useRef([]);
   const emotionFramesRef = useRef([]);
+  const irisSequenceRef = useRef([]);
+  const actionUnitsSequenceRef = useRef([]);
+  const symmetrySequenceRef = useRef([]);
+  const symmetryRegionalRef = useRef([]);
+  const bodyMetricsSequenceRef = useRef([]);
   const captureStartTimeRef = useRef(0);
-  
+
+  const smoothersRef = useRef({
+    headTilt: new ExponentialSmoothing(0.3),
+    forwardHead: new ExponentialSmoothing(0.3),
+    smile: new ExponentialSmoothing(0.4),
+    browTension: new ExponentialSmoothing(0.4),
+    gazeX: new ExponentialSmoothing(0.3),
+    gazeY: new ExponentialSmoothing(0.3),
+    torsoLean: new ExponentialSmoothing(0.3),
+  });
+
   const [liveMetrics, setLiveMetrics] = useState({
     headTilt: 0,
     shoulderAsymmetry: 0,
     forwardHeadAngle: 0,
     blinkDetected: false,
     smile: 0,
-    dominantEmotion: 'neutral',
-    emotionConfidence: 0
+    dominantEmotion: "neutral",
+    emotionConfidence: 0,
+    gazeDirection: "center",
+    symmetryScore: 0,
+    auDominant: "neutral",
+    torsoLean: 0,
+    elbowAngle: 0,
+    kneeAlignment: 0,
   });
-  
+
   const liveMetricsRef = useRef(liveMetrics);
   useEffect(() => {
     liveMetricsRef.current = liveMetrics;
   }, [liveMetrics]);
 
+  // Cargar modelos face-api.js (solo si el modo incluye facial)
   useEffect(() => {
+    if (analysisMode === ANALYSIS_MODES.BODY) {
+      setModelsLoaded(true);
+      return;
+    }
+
     const loadModels = async () => {
-      const MODEL_URL = '/models';
+      const MODEL_URL = "/models";
       try {
-        console.log('Cargando modelos face-api.js...');
+        console.log("Cargando modelos face-api.js...");
         await Promise.all([
           faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
           faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-          faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL)
+          faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL),
         ]);
-        console.log('✅ Modelos face-api.js cargados');
+        console.log("✅ Modelos face-api.js cargados");
         setModelsLoaded(true);
       } catch (error) {
-        console.error('Error cargando modelos face-api.js:', error);
+        console.error("Error cargando modelos face-api.js:", error);
       }
     };
     loadModels();
-  }, []);
+  }, [analysisMode]);
 
   useEffect(() => {
     const initMediaPipe = async () => {
       try {
         const filesetResolver = await FilesetResolver.forVisionTasks(
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm'
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm",
         );
-        
-        faceLandmarkerRef.current = await FaceLandmarker.createFromOptions(filesetResolver, {
-          baseOptions: {
-            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-            delegate: 'GPU'
-          },
-          runningMode: 'VIDEO',
-          numFaces: 1
-        });
-        
-        poseLandmarkerRef.current = await PoseLandmarker.createFromOptions(filesetResolver, {
-          baseOptions: {
-            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
-            delegate: 'GPU'
-          },
-          runningMode: 'VIDEO',
-          numPoses: 1
-        });
-        
-        console.log('✅ MediaPipe cargado');
+
+        // FaceLandmarker solo si el modo incluye facial
+        if (analysisMode !== ANALYSIS_MODES.BODY) {
+          faceLandmarkerRef.current = await FaceLandmarker.createFromOptions(
+            filesetResolver,
+            {
+              baseOptions: {
+                modelAssetPath:
+                  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                delegate: "GPU",
+              },
+              runningMode: "VIDEO",
+              numFaces: 1,
+              outputFaceBlendshapes: true,
+              outputFacialTransformationMatrixes: true,
+            },
+          );
+        }
+
+        // PoseLandmarker solo si el modo incluye corporal
+        if (analysisMode !== ANALYSIS_MODES.FACIAL) {
+          // PoseLandmarker SIEMPRE cargado (necesario para postura cervical)
+          poseLandmarkerRef.current = await PoseLandmarker.createFromOptions(
+            filesetResolver,
+            {
+              baseOptions: {
+                modelAssetPath:
+                  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+                delegate: "GPU",
+              },
+              runningMode: "VIDEO",
+              numPoses: 1,
+            },
+          );
+        }
+
+        console.log(`✅ MediaPipe cargado (modo: ${analysisMode})`);
         isRunningRef.current = true;
-        
+
         const detectLoop = () => {
           if (!isRunningRef.current) return;
-          
+
           const video = webcamRef.current?.video;
           const canvas = canvasRef.current;
-          
+
           if (!video || !canvas || video.readyState < 2) {
             animationFrameRef.current = requestAnimationFrame(detectLoop);
             return;
           }
-          
-          const ctx = canvas.getContext('2d');
-          
+
+          const ctx = canvas.getContext("2d");
+
           if (canvas.width !== video.videoWidth) {
             canvas.width = video.videoWidth;
             canvas.height = video.videoHeight;
           }
-          
+
           ctx.clearRect(0, 0, canvas.width, canvas.height);
-          
+
           if (!drawingUtilsRef.current) {
             drawingUtilsRef.current = new DrawingUtils(ctx);
           }
-          
+
           const drawingUtils = drawingUtilsRef.current;
           const startTimeMs = performance.now();
-          
+
           let currentFaceMetrics = null;
           let currentPostureMetrics = null;
-          
-          if (faceLandmarkerRef.current) {
-            const faceResults = faceLandmarkerRef.current.detectForVideo(video, startTimeMs);
-            if (faceResults.faceLandmarks && faceResults.faceLandmarks.length > 0) {
+          let currentGazeMetrics = null;
+          let currentSymmetry = null;
+          let currentActionUnits = null;
+          let currentBodyMetrics = null;
+
+          // Face Mesh (solo si modo incluye facial)
+          if (
+            faceLandmarkerRef.current &&
+            analysisMode !== ANALYSIS_MODES.BODY
+          ) {
+            const faceResults = faceLandmarkerRef.current.detectForVideo(
+              video,
+              startTimeMs,
+            );
+
+            if (
+              faceResults.faceLandmarks &&
+              faceResults.faceLandmarks.length > 0
+            ) {
               const face = faceResults.faceLandmarks[0];
-              currentFaceMetrics = calculateAllFaceMetrics(face);
-              
-              const mirroredFace = face.map(point => ({
+              const quality = validateFaceQuality(face);
+              setFaceQuality(quality);
+
+              if (quality.valid) {
+                currentFaceMetrics = calculateAllFaceMetrics(face);
+
+                const rightIris = calculateIrisPosition(face, "right");
+                const leftIris = calculateIrisPosition(face, "left");
+
+                if (rightIris && leftIris) {
+                  const avgX = (rightIris.x + leftIris.x) / 2;
+                  const avgY = (rightIris.y + leftIris.y) / 2;
+                  const smoothedX = smoothersRef.current.gazeX.update(avgX);
+                  const smoothedY = smoothersRef.current.gazeY.update(avgY);
+
+                  currentGazeMetrics = calculateAllGazeMetrics(face, [
+                    { x: smoothedX, y: smoothedY },
+                  ]);
+                  irisSequenceRef.current.push({ x: smoothedX, y: smoothedY });
+                }
+
+                currentActionUnits = calculateActionUnits(face);
+                if (currentActionUnits) {
+                  actionUnitsSequenceRef.current.push(currentActionUnits);
+                }
+
+                currentSymmetry = calculateFacialSymmetry(face);
+                if (currentSymmetry) {
+                  symmetrySequenceRef.current.push(
+                    currentSymmetry.global_score,
+                  );
+                }
+              }
+
+              const mirroredFace = face.map((point) => ({
                 x: 1 - point.x,
                 y: point.y,
                 z: point.z,
-                visibility: point.visibility
+                visibility: point.visibility,
               }));
-              
+
               drawingUtils.drawConnectors(
-                mirroredFace, 
-                FaceLandmarker.FACE_LANDMARKS_TESSELATION, 
-                { color: '#C0C0C070', lineWidth: 0.5 }
+                mirroredFace,
+                FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+                { color: "#C0C0C070", lineWidth: 0.5 },
               );
-              drawingUtils.drawLandmarks(
-                mirroredFace, 
-                { color: '#FF0000', lineWidth: 1, radius: 1 }
-              );
+              drawingUtils.drawLandmarks(mirroredFace, {
+                color: "#FF0000",
+                lineWidth: 1,
+                radius: 1,
+              });
             }
           }
-          
+
+          // Pose: SIEMPRE capturar postura cervical, métricas corporales solo en modo corporal/ambos
           if (poseLandmarkerRef.current) {
-            const poseResults = poseLandmarkerRef.current.detectForVideo(video, startTimeMs);
+            const poseResults = poseLandmarkerRef.current.detectForVideo(
+              video,
+              startTimeMs,
+            );
             if (poseResults.landmarks && poseResults.landmarks.length > 0) {
               const pose = poseResults.landmarks[0];
+
+              // SIEMPRE calcular postura cervical (head tilt, forward head, hombros)
               currentPostureMetrics = calculateAllPostureMetrics(pose);
-              
-              const mirroredPose = pose.map(point => ({
-                x: 1 - point.x,
-                y: point.y,
-                z: point.z,
-                visibility: point.visibility
-              }));
-              
-              drawingUtils.drawConnectors(
-                mirroredPose, 
-                PoseLandmarker.POSE_CONNECTIONS, 
-                { color: '#00FF00', lineWidth: 2 }
-              );
-              drawingUtils.drawLandmarks(
-                mirroredPose, 
-                { color: '#FF0000', lineWidth: 1, radius: 3 }
-              );
+
+              // SOLO en modo corporal/ambos calcular métricas extendidas del cuerpo
+              if (analysisMode !== ANALYSIS_MODES.FACIAL) {
+                currentBodyMetrics = calculateAllBodyMetrics(pose);
+              }
+
+              // SOLO dibujar esqueleto en modo corporal/ambos (en facial solo mostramos cara)
+              if (analysisMode !== ANALYSIS_MODES.FACIAL) {
+                const mirroredPose = pose.map((point) => ({
+                  x: 1 - point.x,
+                  y: point.y,
+                  z: point.z,
+                  visibility: point.visibility,
+                }));
+
+                drawingUtils.drawConnectors(
+                  mirroredPose,
+                  PoseLandmarker.POSE_CONNECTIONS,
+                  { color: "#00FF00", lineWidth: 2 },
+                );
+                drawingUtils.drawLandmarks(mirroredPose, {
+                  color: "#FF0000",
+                  lineWidth: 1,
+                  radius: 3,
+                });
+              }
             }
           }
-          
-          if (currentFaceMetrics || currentPostureMetrics) {
-            setLiveMetrics(prev => ({
+
+          // Actualizar métricas en vivo
+          if (
+            currentFaceMetrics ||
+            currentPostureMetrics ||
+            currentGazeMetrics ||
+            currentBodyMetrics
+          ) {
+            const smoothedHeadTilt = currentPostureMetrics
+              ? smoothersRef.current.headTilt.update(
+                  currentPostureMetrics.headTilt,
+                )
+              : liveMetricsRef.current.headTilt;
+
+            const smoothedForwardHead = currentPostureMetrics
+              ? smoothersRef.current.forwardHead.update(
+                  currentPostureMetrics.forwardHeadAngle,
+                )
+              : liveMetricsRef.current.forwardHeadAngle;
+
+            const smoothedSmile = currentFaceMetrics
+              ? smoothersRef.current.smile.update(currentFaceMetrics.smile)
+              : liveMetricsRef.current.smile;
+
+            const smoothedTorsoLean = currentBodyMetrics
+              ? smoothersRef.current.torsoLean.update(
+                  currentBodyMetrics.torsoLean,
+                )
+              : liveMetricsRef.current.torsoLean;
+
+            const auInterpretation = currentActionUnits
+              ? interpretActionUnits(currentActionUnits)
+              : { dominant_expression: "neutral" };
+
+            setLiveMetrics((prev) => ({
               ...prev,
-              headTilt: currentPostureMetrics?.headTilt || prev.headTilt,
-              shoulderAsymmetry: currentPostureMetrics?.shoulderAsymmetry || prev.shoulderAsymmetry,
-              forwardHeadAngle: currentPostureMetrics?.forwardHeadAngle || prev.forwardHeadAngle,
+              headTilt: smoothedHeadTilt,
+              shoulderAsymmetry:
+                currentPostureMetrics?.shoulderAsymmetry ||
+                prev.shoulderAsymmetry,
+              forwardHeadAngle: smoothedForwardHead,
               blinkDetected: currentFaceMetrics?.ear?.blink || false,
-              smile: currentFaceMetrics?.smile || prev.smile
+              smile: smoothedSmile,
+              browTension: currentFaceMetrics?.browTension || prev.browTension,
+              gazeDirection:
+                currentGazeMetrics?.current_direction || prev.gazeDirection,
+              symmetryScore:
+                currentSymmetry?.global_score || prev.symmetryScore,
+              auDominant: auInterpretation.dominant_expression,
+              torsoLean: smoothedTorsoLean,
+              elbowAngle: currentBodyMetrics?.elbow?.right || prev.elbowAngle,
+              kneeAlignment:
+                currentBodyMetrics?.kneeAlignment || prev.kneeAlignment,
             }));
           }
-          
+
           animationFrameRef.current = requestAnimationFrame(detectLoop);
         };
-        
+
         detectLoop();
       } catch (error) {
-        console.error('Error cargando MediaPipe:', error);
+        console.error("Error cargando MediaPipe:", error);
       }
     };
-    
+
     initMediaPipe();
-    
+
     return () => {
       isRunningRef.current = false;
       if (animationFrameRef.current) {
@@ -223,25 +421,28 @@ const VisionCapture = () => {
       }
       if (faceLandmarkerRef.current) faceLandmarkerRef.current.close();
       if (poseLandmarkerRef.current) poseLandmarkerRef.current.close();
+      faceLandmarkerRef.current = null;
+      poseLandmarkerRef.current = null;
     };
-  }, []);
+  }, [analysisMode]);
 
   const captureFaceApiData = async () => {
+    if (analysisMode === ANALYSIS_MODES.BODY) return null;
     if (!webcamRef.current?.video || !modelsLoaded) return null;
-    
+
     const video = webcamRef.current.video;
     const detections = await faceapi
       .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
       .withFaceLandmarks()
       .withFaceExpressions();
-    
+
     if (detections) {
       return {
         expressions: detections.expressions,
-        landmarks: detections.landmarks.positions.map(p => ({
+        landmarks: detections.landmarks.positions.map((p) => ({
           x: p.x / video.videoWidth,
-          y: p.y / video.videoHeight
-        }))
+          y: p.y / video.videoHeight,
+        })),
       };
     }
     return null;
@@ -249,33 +450,63 @@ const VisionCapture = () => {
 
   const captureMediaPipeData = () => {
     const video = webcamRef.current?.video;
-    if (!video || !faceLandmarkerRef.current || !poseLandmarkerRef.current) return null;
-    
+    if (!video) return null;
+
     const startTimeMs = performance.now();
-    const faceResults = faceLandmarkerRef.current.detectForVideo(video, startTimeMs);
-    const poseResults = poseLandmarkerRef.current.detectForVideo(video, startTimeMs);
-    
+    const faceResults = faceLandmarkerRef.current?.detectForVideo(
+      video,
+      startTimeMs,
+    );
+    const poseResults = poseLandmarkerRef.current?.detectForVideo(
+      video,
+      startTimeMs,
+    );
+
     const faceLandmarks = faceResults?.faceLandmarks?.[0] || [];
     const poseLandmarks = poseResults?.landmarks?.[0] || [];
-    
-    const faceMetrics = calculateAllFaceMetrics(faceLandmarks);
-    const postureMetrics = calculateAllPostureMetrics(poseLandmarks);
-    
-    return {
+
+    const faceMetrics =
+      faceLandmarks.length > 0 ? calculateAllFaceMetrics(faceLandmarks) : null;
+    const postureMetrics =
+      poseLandmarks.length > 0
+        ? calculateAllPostureMetrics(poseLandmarks)
+        : null;
+    const bodyMetrics =
+      poseLandmarks.length > 0 ? calculateAllBodyMetrics(poseLandmarks) : null;
+    const gazeMetrics =
+      faceLandmarks.length > 0
+        ? calculateAllGazeMetrics(faceLandmarks, null)
+        : null;
+    const actionUnits =
+      faceLandmarks.length > 0 ? calculateActionUnits(faceLandmarks) : null;
+    const symmetry =
+      faceLandmarks.length > 0 ? calculateFacialSymmetry(faceLandmarks) : null;
+
+    const rawData = {
       faceLandmarks,
       poseLandmarks,
       faceMetrics,
-      postureMetrics
+      postureMetrics,
+      bodyMetrics,
+      gazeMetrics,
+      actionUnits,
+      symmetry,
+      quality:
+        faceLandmarks.length > 0
+          ? validateFaceQuality(faceLandmarks)
+          : { valid: true },
     };
+
+    return applyCalibration(rawData);
   };
 
   const startCapture = async () => {
     if (isCapturing) return;
-    
+
     setIsCapturing(true);
     setCaptureProgress(0);
     framesRef.current = [];
-    
+
     earSequenceRef.current = [];
     headTiltSequenceRef.current = [];
     headPoseSequenceRef.current = { yaw: [], pitch: [], roll: [] };
@@ -284,67 +515,104 @@ const VisionCapture = () => {
     browTensionSequenceRef.current = [];
     mouthOpenSequenceRef.current = [];
     emotionFramesRef.current = [];
+    irisSequenceRef.current = [];
+    actionUnitsSequenceRef.current = [];
+    symmetrySequenceRef.current = [];
+    symmetryRegionalRef.current = [];
+    bodyMetricsSequenceRef.current = [];
     captureStartTimeRef.current = getTimestamp();
-    
+
+    Object.values(smoothersRef.current).forEach((s) => s.reset());
+
     const duration = 10000;
     const interval = 100;
     const totalFrames = duration / interval;
     let frameCount = 0;
-    
+
     captureIntervalRef.current = setInterval(async () => {
       frameCount++;
       setCaptureProgress((frameCount / totalFrames) * 100);
-      
+
       const [mediapipeData, faceApiData] = await Promise.all([
         Promise.resolve(captureMediaPipeData()),
-        captureFaceApiData()
+        captureFaceApiData(),
       ]);
-      
+
       if (mediapipeData) {
-        const { faceMetrics, postureMetrics } = mediapipeData;
-        
+        const {
+          faceMetrics,
+          postureMetrics,
+          actionUnits,
+          symmetry,
+          bodyMetrics,
+        } = mediapipeData;
+
         if (faceMetrics) {
           earSequenceRef.current.push(faceMetrics.ear.average);
           smileSequenceRef.current.push(faceMetrics.smile);
           browTensionSequenceRef.current.push(faceMetrics.browTension);
           mouthOpenSequenceRef.current.push(faceMetrics.mouthOpen);
-          
+
           if (faceMetrics.headPose) {
             headPoseSequenceRef.current.yaw.push(faceMetrics.headPose.yaw);
             headPoseSequenceRef.current.pitch.push(faceMetrics.headPose.pitch);
             headPoseSequenceRef.current.roll.push(faceMetrics.headPose.roll);
           }
         }
-        
+
         if (postureMetrics) {
           headTiltSequenceRef.current.push(postureMetrics.headTilt);
           forwardHeadSequenceRef.current.push(postureMetrics.forwardHeadAngle);
         }
+
+        if (actionUnits) actionUnitsSequenceRef.current.push(actionUnits);
+        if (symmetry) {
+          symmetrySequenceRef.current.push(symmetry.global_score);
+          if (symmetry.regional_scores) {
+            symmetryRegionalRef.current.push(symmetry.regional_scores);
+          } else {
+            console.warn("⚠️ Frame sin regional_scores, symmetry:", symmetry);
+          }
+        }
+        if (bodyMetrics) bodyMetricsSequenceRef.current.push(bodyMetrics);
+
+        if (mediapipeData.gazeMetrics?.iris_position?.right) {
+          irisSequenceRef.current.push({
+            x:
+              (mediapipeData.gazeMetrics.iris_position.right.x +
+                mediapipeData.gazeMetrics.iris_position.left.x) /
+              2,
+            y:
+              (mediapipeData.gazeMetrics.iris_position.right.y +
+                mediapipeData.gazeMetrics.iris_position.left.y) /
+              2,
+          });
+        }
       }
-      
+
       if (faceApiData) {
         emotionFramesRef.current.push(faceApiData);
-        
+
         const expressions = faceApiData.expressions;
-        const dominantEmotion = Object.entries(expressions).reduce((a, b) => 
-          a[1] > b[1] ? a : b
+        const dominantEmotion = Object.entries(expressions).reduce((a, b) =>
+          a[1] > b[1] ? a : b,
         );
-        setLiveMetrics(prev => ({
+        setLiveMetrics((prev) => ({
           ...prev,
           dominantEmotion: dominantEmotion[0],
-          emotionConfidence: (dominantEmotion[1] * 100).toFixed(1)
+          emotionConfidence: (dominantEmotion[1] * 100).toFixed(1),
         }));
       }
-      
+
       if (mediapipeData || faceApiData) {
         framesRef.current.push({
           timestamp: getTimestamp(),
           frameNumber: frameCount,
           mediapipe: mediapipeData,
-          faceApi: faceApiData
+          faceApi: faceApiData,
         });
       }
-      
+
       if (frameCount >= totalFrames) {
         stopCapture();
       }
@@ -356,143 +624,274 @@ const VisionCapture = () => {
       clearInterval(captureIntervalRef.current);
       captureIntervalRef.current = null;
     }
-    
+
     setIsCapturing(false);
     setCaptureProgress(0);
-    
+
     const duration = getDuration(captureStartTimeRef.current);
-    
     const summaryMetrics = calculateSummaryMetrics(duration);
-    
+
     const sessionData = {
       createdAt: new Date().toISOString(),
       duration,
+      analysisMode,
       summary_metrics: summaryMetrics,
-      raw_frames: framesRef.current
+      raw_frames: framesRef.current,
     };
-    
+
     try {
       const sessionId = await saveSession(sessionData);
       const savedSession = await getSession(sessionId);
-      
-      alert(`✅ Sesión capturada con ID: ${sessionId}\nFrames: ${framesRef.current.length}\nParpadeos: ${summaryMetrics.facial.blink_count}`);
-      
+
+      alert(
+        `✅ Captura completada\n\n` +
+          `Modo: ${analysisMode === ANALYSIS_MODES.BOTH ? "Ambos" : analysisMode === ANALYSIS_MODES.FACIAL ? "Facial" : "Corporal"}\n` +
+          `Frames: ${framesRef.current.length}`,
+      );
+
       await loadSessions();
-      
-      // Abrir dashboard automáticamente
       setSelectedSession(savedSession);
     } catch (error) {
-      alert('❌ Error guardando sesión: ' + error.message);
+      alert("❌ Error guardando sesión: " + error.message);
     }
-    
+
     framesRef.current = [];
   };
 
   const calculateSummaryMetrics = (duration) => {
     const blinkCount = countBlinks(earSequenceRef.current);
     const blinkRate = calculateBlinkRate(blinkCount, duration);
-    const blinkIrregularity = calculateBlinkIrregularity(earSequenceRef.current);
-    
+    const blinkIrregularity = calculateBlinkIrregularity(
+      earSequenceRef.current,
+    );
+
     const headTiltMean = calculateMean(headTiltSequenceRef.current);
     const headTiltVariance = calculateVariance(headTiltSequenceRef.current);
-    const headTiltRange = calculateRange(headTiltSequenceRef.current);
-    
     const forwardHeadMean = calculateMean(forwardHeadSequenceRef.current);
     const forwardHeadMax = calculateRange(forwardHeadSequenceRef.current).max;
-    
+
     const yawVariance = calculateVariance(headPoseSequenceRef.current.yaw);
     const pitchVariance = calculateVariance(headPoseSequenceRef.current.pitch);
     const rollVariance = calculateVariance(headPoseSequenceRef.current.roll);
-    const yawRange = calculateRange(headPoseSequenceRef.current.yaw);
-    const pitchRange = calculateRange(headPoseSequenceRef.current.pitch);
-    const rollRange = calculateRange(headPoseSequenceRef.current.roll);
-    
     const headMovementVariance = parseFloat(
-      ((yawVariance + pitchVariance + rollVariance) / 3).toFixed(4)
+      ((yawVariance + pitchVariance + rollVariance) / 3).toFixed(4),
     );
-    
+
     const smileMean = calculateMean(smileSequenceRef.current);
-    const smileMax = calculateRange(smileSequenceRef.current).max;
     const browTensionMean = calculateMean(browTensionSequenceRef.current);
     const mouthOpenMean = calculateMean(mouthOpenSequenceRef.current);
-    
+
     const emotionalData = processEmotionSequence(emotionFramesRef.current);
-    
+    const gazeStability =
+      calculateAllGazeMetrics(null, irisSequenceRef.current)?.stability || null;
+    const gazeAversion =
+      calculateAllGazeMetrics(null, irisSequenceRef.current)?.aversion || null;
+
+    const actionUnitsAvg =
+      actionUnitsSequenceRef.current.length > 0
+        ? {
+            AU01_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU01),
+            ),
+            AU04_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU04),
+            ),
+            AU06_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU06),
+            ),
+            AU12_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU12),
+            ),
+            AU15_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU15),
+            ),
+            AU17_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.AU17),
+            ),
+            DuchenneSmile_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.DuchenneSmile),
+            ),
+            FrownTension_mean: calculateMean(
+              actionUnitsSequenceRef.current.map((au) => au.FrownTension),
+            ),
+          }
+        : null;
+
+    const symmetryMean = calculateMean(symmetrySequenceRef.current);
+    const symmetryVariance = calculateVariance(symmetrySequenceRef.current);
+
+    // Calcular simetría regional promedio
+    let symmetryRegionalAvg = null;
+    if (symmetryRegionalRef.current.length > 0) {
+      const regions = [
+        "forehead",
+        "eyebrows",
+        "eyes",
+        "nose",
+        "cheeks",
+        "mouth",
+        "jaw",
+        "chin",
+      ];
+      symmetryRegionalAvg = {};
+      regions.forEach((region) => {
+        const values = symmetryRegionalRef.current
+          .map((rs) => rs[region])
+          .filter((v) => v !== undefined);
+        symmetryRegionalAvg[region] = calculateMean(values);
+      });
+    }
+    // Métricas corporales
+    const bodyMetricsAvg =
+      bodyMetricsSequenceRef.current.length > 0
+        ? {
+            torsoLean_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.torsoLean),
+            ),
+            elbow_left_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.elbow?.left || 0),
+            ),
+            elbow_right_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.elbow?.right || 0),
+            ),
+            knee_left_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.knee?.left || 0),
+            ),
+            knee_right_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.knee?.right || 0),
+            ),
+            kneeAlignment_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map((b) => b.kneeAlignment),
+            ),
+            shoulderElevation_mean: calculateMean(
+              bodyMetricsSequenceRef.current.map(
+                (b) => b.shoulderElevation?.average || 0,
+              ),
+            ),
+          }
+        : null;
+
     const totalFrames = framesRef.current.length;
-    const validFaceFrames = framesRef.current.filter(f => f.mediapipe?.faceLandmarks?.length > 0).length;
-    const faceDetectionRate = totalFrames > 0 ? (validFaceFrames / totalFrames) : 0;
-    
+    const validFrames = framesRef.current.filter(
+      (f) => f.mediapipe?.quality?.valid,
+    ).length;
+    const faceDetectionRate = totalFrames > 0 ? validFrames / totalFrames : 0;
+
     return {
+      analysisMode,
       posture: {
         forward_head_angle_mean: forwardHeadMean,
         forward_head_angle_max: forwardHeadMax,
         head_tilt_mean: headTiltMean,
         head_tilt_variance: headTiltVariance,
-        head_tilt_range: headTiltRange,
         head_movement_variance: headMovementVariance,
         head_pose: {
-          yaw_range: yawRange,
           yaw_variance: yawVariance,
-          pitch_range: pitchRange,
           pitch_variance: pitchVariance,
-          roll_range: rollRange,
-          roll_variance: rollVariance
+          roll_variance: rollVariance,
         },
         risk_assessment: {
-          cervical_risk: forwardHeadMean > 15 ? 'ALTO' : forwardHeadMean > 10 ? 'MEDIO' : 'BAJO',
-          movement_agitation: headMovementVariance > 50 ? 'ALTO' : headMovementVariance > 20 ? 'MEDIO' : 'BAJO'
-        }
+          cervical_risk:
+            forwardHeadMean > 15
+              ? "ALTO"
+              : forwardHeadMean > 10
+                ? "MEDIO"
+                : "BAJO",
+          movement_agitation:
+            headMovementVariance > 50
+              ? "ALTO"
+              : headMovementVariance > 20
+                ? "MEDIO"
+                : "BAJO",
+        },
       },
       facial: {
         blink_count: blinkCount,
         blink_rate_per_minute: blinkRate,
         blink_irregularity: blinkIrregularity,
         smile_mean: smileMean,
-        smile_max: smileMax,
         brow_tension_mean: browTensionMean,
         mouth_open_mean: mouthOpenMean,
+        symmetry_mean: symmetryMean,
+        symmetry_variance: symmetryVariance,
+        regional_scores: symmetryRegionalAvg,
         indicators: {
-          visual_fatigue: blinkRate > 25 ? 'POSIBLE' : 'NORMAL',
-          stress_tension: browTensionMean > 0.5 ? 'ELEVADA' : 'NORMAL',
-          positive_affect: smileMean > 0.3 ? 'PRESENTE' : 'NEUTRO'
-        }
+          visual_fatigue: blinkRate > 25 ? "POSIBLE" : "NORMAL",
+          stress_tension: browTensionMean > 0.5 ? "ELEVADA" : "NORMAL",
+          positive_affect: smileMean > 0.3 ? "PRESENTE" : "NEUTRO",
+          facial_symmetry:
+            symmetryMean > 0.85
+              ? "EXCELENTE"
+              : symmetryMean > 0.7
+                ? "BUENA"
+                : "REGULAR",
+        },
       },
+      action_units: actionUnitsAvg,
+      gaze: {
+        stability: gazeStability,
+        aversion: gazeAversion,
+        total_samples: irisSequenceRef.current.length,
+      },
+      body: bodyMetricsAvg,
       emotional: emotionalData || {
         distribution: {},
-        predominant: 'no_detectado',
+        predominant: "no_detectado",
         predominantPercentage: 0,
-        variability: 0
+        variability: 0,
       },
       quality: {
         total_frames: totalFrames,
-        valid_face_frames: validFaceFrames,
+        valid_frames: validFrames,
         face_detection_rate: parseFloat(faceDetectionRate.toFixed(3)),
-        capture_quality: faceDetectionRate > 0.9 ? 'EXCELENTE' : faceDetectionRate > 0.7 ? 'BUENA' : 'REGULAR'
-      }
+        capture_quality:
+          faceDetectionRate > 0.9
+            ? "EXCELENTE"
+            : faceDetectionRate > 0.7
+              ? "BUENA"
+              : "REGULAR",
+      },
     };
   };
 
   const exportSession = async (sessionId) => {
     const session = await getSession(sessionId);
-    if (!session) {
-      alert('Sesión no encontrada');
-      return;
-    }
-    
-    const blob = new Blob([JSON.stringify(session, null, 2)], { type: 'application/json' });
+    if (!session) return;
+
+    const blob = new Blob([JSON.stringify(session, null, 2)], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
+    const a = document.createElement("a");
     a.href = url;
     a.download = `session_${session.id}_${session.createdAt}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
+  const handleDeleteSession = async (sessionId) => {
+    try {
+      await deleteSession(sessionId);
+      await loadSessions();
+      setDeleteConfirm(null);
+    } catch (error) {
+      alert("Error eliminando sesión: " + error.message);
+    }
+  };
+
+  const handleDeleteAll = async () => {
+    try {
+      await deleteAllSessions();
+      await loadSessions();
+      setDeleteConfirm(null);
+    } catch (error) {
+      alert("Error eliminando todas las sesiones: " + error.message);
+    }
+  };
+
   const viewDashboard = async (sessionId) => {
     const session = await getSession(sessionId);
-    if (session) {
-      setSelectedSession(session);
-    }
+    if (session) setSelectedSession(session);
   };
 
   const loadSessions = async () => {
@@ -504,262 +903,710 @@ const VisionCapture = () => {
     loadSessions();
   }, []);
 
+  const handleCalibrationComplete = () => {
+    setIsCalibrated(true);
+    setShowCalibration(false);
+  };
+
+  const handleRecalibrate = () => {
+    if (
+      confirm("¿Deseas eliminar la calibración actual y volver a calibrar?")
+    ) {
+      clearCalibrationProfile();
+      setIsCalibrated(false);
+      setShowCalibration(true);
+    }
+  };
+
   const emotionColors = {
-    neutral: '#64748b',
-    happy: '#10b981',
-    sad: '#3b82f6',
-    angry: '#dc2626',
-    fearful: '#f59e0b',
-    disgusted: '#7c3aed',
-    surprised: '#ec4899'
+    neutral: "#64748b",
+    happy: "#10b981",
+    sad: "#3b82f6",
+    angry: "#dc2626",
+    fearful: "#f59e0b",
+    disgusted: "#7c3aed",
+    surprised: "#ec4899",
+  };
+
+  const modeConfig = {
+    [ANALYSIS_MODES.FACIAL]: { icon: "👤", label: "Facial", color: "#ec4899" },
+    [ANALYSIS_MODES.BODY]: { icon: "🦴", label: "Corporal", color: "#10b981" },
+    [ANALYSIS_MODES.BOTH]: { icon: "✨", label: "Ambos", color: "#667eea" },
   };
 
   return (
-    <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
-      <h2 style={{ textAlign: 'center', color: '#1e293b' }}>📷 Captura Biométrica Profesional</h2>
-      <p style={{ textAlign: 'center', color: '#64748b', fontSize: '14px' }}>
-        MediaPipe (468 pts) + face-api.js (68 pts + emociones) + Métricas Clínicas Derivadas
-      </p>
-      
-      <div style={{ 
-        position: 'relative', 
-        width: '640px', 
-        margin: '20px auto', 
-        borderRadius: '12px', 
-        overflow: 'hidden', 
-        boxShadow: '0 10px 30px rgba(0,0,0,0.2)',
-        background: '#000'
-      }}>
-        <Webcam 
-          ref={webcamRef} 
-          audio={false} 
+    <div style={{ maxWidth: "1000px", margin: "0 auto", padding: "20px" }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginBottom: "10px",
+        }}
+      >
+        <h2 style={{ margin: 0, color: "#1e293b" }}>
+          📷 Captura Biométrica de Precisión
+        </h2>
+        <div style={{ fontSize: "12px", color: "#64748b" }}>
+          💡 Haz clic en "?" abajo a la derecha para ver qué significa cada
+          métrica
+        </div>
+      </div>
+
+      {/* Segmented Control */}
+      <div
+        style={{
+          display: "flex",
+          gap: "4px",
+          padding: "4px",
+          background: "#f1f5f9",
+          borderRadius: "10px",
+          marginBottom: "15px",
+        }}
+      >
+        {Object.entries(modeConfig).map(([mode, config]) => (
+          <button
+            key={mode}
+            onClick={() => setAnalysisMode(mode)}
+            style={{
+              flex: 1,
+              padding: "12px 20px",
+              background: analysisMode === mode ? "white" : "transparent",
+              color: analysisMode === mode ? config.color : "#64748b",
+              border: "none",
+              borderRadius: "8px",
+              cursor: "pointer",
+              fontSize: "15px",
+              fontWeight: analysisMode === mode ? "bold" : "normal",
+              boxShadow:
+                analysisMode === mode ? "0 2px 8px rgba(0,0,0,0.08)" : "none",
+              transition: "all 0.2s ease",
+            }}
+          >
+            {config.icon} {config.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Indicador de calidad */}
+      <div
+        style={{
+          textAlign: "center",
+          padding: "8px",
+          marginBottom: "15px",
+          background: faceQuality.valid ? "#dcfce7" : "#fee2e2",
+          color: faceQuality.valid ? "#166534" : "#991b1b",
+          borderRadius: "8px",
+          fontWeight: "bold",
+          fontSize: "14px",
+        }}
+      >
+        {faceQuality.valid ? "✅ " : "⚠️ "}
+        {faceQuality.reason}
+        {faceQuality.confidence &&
+          ` (Confianza: ${(faceQuality.confidence * 100).toFixed(0)}%)`}
+      </div>
+
+      {/* Cámara */}
+      <div
+        style={{
+          position: "relative",
+          width: "640px",
+          margin: "20px auto",
+          borderRadius: "12px",
+          overflow: "hidden",
+          boxShadow: "0 10px 30px rgba(0,0,0,0.2)",
+          background: "#000",
+        }}
+      >
+        <Webcam
+          ref={webcamRef}
+          audio={false}
           mirrored={true}
-          style={{ 
-            width: '100%', 
-            display: 'block'
-          }} 
+          style={{ width: "100%", display: "block" }}
         />
-        
-        <canvas 
-          ref={canvasRef} 
-          style={{ 
-            position: 'absolute', 
-            top: 0, 
-            left: 0, 
-            width: '100%', 
-            height: '100%'
-          }} 
+        <canvas
+          ref={canvasRef}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            width: "100%",
+            height: "100%",
+          }}
         />
-        
-        {liveMetrics.blinkDetected && (
-          <div style={{
-            position: 'absolute',
-            top: '10px',
-            right: '10px',
-            background: '#dc2626',
-            color: 'white',
-            padding: '6px 12px',
-            borderRadius: '6px',
-            fontSize: '12px',
-            fontWeight: 'bold'
-          }}>
+
+        {liveMetrics.blinkDetected && analysisMode !== ANALYSIS_MODES.BODY && (
+          <div
+            style={{
+              position: "absolute",
+              top: "10px",
+              right: "10px",
+              background: "#dc2626",
+              color: "white",
+              padding: "6px 12px",
+              borderRadius: "6px",
+              fontSize: "12px",
+              fontWeight: "bold",
+            }}
+          >
             👁️ Parpadeo
           </div>
         )}
-        
-        <div style={{ 
-          position: 'absolute', 
-          bottom: '10px', 
-          left: '10px', 
-          right: '10px', 
-          background: 'rgba(0,0,0,0.85)', 
-          color: 'white', 
-          padding: '12px', 
-          borderRadius: '8px', 
-          fontSize: '11px',
-          fontFamily: 'monospace'
-        }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
-            <div>
-              <strong>Cabeza Inclinación:</strong> {liveMetrics.headTilt}°
+
+        {/* Panel de métricas */}
+        <div
+          style={{
+            position: "absolute",
+            bottom: "10px",
+            left: "10px",
+            right: "10px",
+            background: "rgba(0,0,0,0.9)",
+            color: "white",
+            padding: "12px",
+            borderRadius: "8px",
+            fontSize: "11px",
+            fontFamily: "monospace",
+          }}
+        >
+          {analysisMode === ANALYSIS_MODES.FACIAL && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(3, 1fr)",
+                gap: "8px",
+              }}
+            >
+              <div>
+                <strong>Cabeza:</strong> {liveMetrics.headTilt.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Forward:</strong>{" "}
+                {liveMetrics.forwardHeadAngle.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Sonrisa:</strong> {(liveMetrics.smile * 100).toFixed(0)}
+                %
+              </div>
+              <div>
+                <strong>Cejas:</strong>{" "}
+                {(liveMetrics.browTension * 100).toFixed(0)}%
+              </div>
+              <div>
+                <strong>Simetría:</strong>{" "}
+                {(liveMetrics.symmetryScore * 100).toFixed(0)}%
+              </div>
+              <div>
+                <strong>AU:</strong> {liveMetrics.auDominant}
+              </div>
             </div>
-            <div>
-              <strong>Forward Head:</strong> {liveMetrics.forwardHeadAngle}°
+          )}
+
+          {analysisMode === ANALYSIS_MODES.BODY && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(3, 1fr)",
+                gap: "8px",
+              }}
+            >
+              <div>
+                <strong>Cabeza:</strong> {liveMetrics.headTilt.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Forward:</strong>{" "}
+                {liveMetrics.forwardHeadAngle.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Hombros:</strong>{" "}
+                {liveMetrics.shoulderAsymmetry.toFixed(3)}
+              </div>
+              <div>
+                <strong>Torso:</strong> {liveMetrics.torsoLean.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Codo:</strong> {liveMetrics.elbowAngle.toFixed(0)}°
+              </div>
+              <div>
+                <strong>Rodillas:</strong>{" "}
+                {liveMetrics.kneeAlignment.toFixed(2)}
+              </div>
             </div>
-            <div>
-              <strong>Asimetría Hombros:</strong> {liveMetrics.shoulderAsymmetry}
+          )}
+
+          {analysisMode === ANALYSIS_MODES.BOTH && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(3, 1fr)",
+                gap: "8px",
+              }}
+            >
+              <div>
+                <strong>Cabeza:</strong> {liveMetrics.headTilt.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Forward:</strong>{" "}
+                {liveMetrics.forwardHeadAngle.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Torso:</strong> {liveMetrics.torsoLean.toFixed(1)}°
+              </div>
+              <div>
+                <strong>Sonrisa:</strong> {(liveMetrics.smile * 100).toFixed(0)}
+                %
+              </div>
+              <div>
+                <strong>Simetría:</strong>{" "}
+                {(liveMetrics.symmetryScore * 100).toFixed(0)}%
+              </div>
+              <div>
+                <strong>Emoción:</strong>
+                <span
+                  style={{
+                    marginLeft: "4px",
+                    padding: "2px 6px",
+                    background:
+                      emotionColors[liveMetrics.dominantEmotion] || "#64748b",
+                    borderRadius: "4px",
+                    textTransform: "capitalize",
+                    fontSize: "10px",
+                  }}
+                >
+                  {liveMetrics.dominantEmotion}
+                </span>
+              </div>
             </div>
-            <div>
-              <strong>Sonrisa:</strong> {(liveMetrics.smile * 100).toFixed(0)}%
-            </div>
-            <div>
-              <strong>Emoción:</strong> 
-              <span style={{ 
-                marginLeft: '6px', 
-                padding: '2px 6px', 
-                background: emotionColors[liveMetrics.dominantEmotion] || '#64748b',
-                borderRadius: '4px',
-                textTransform: 'capitalize'
-              }}>
-                {liveMetrics.dominantEmotion}
-              </span>
-            </div>
-            <div>
-              <strong>Confianza:</strong> {liveMetrics.emotionConfidence}%
-            </div>
-          </div>
+          )}
         </div>
-        
+
         {!modelsLoaded && (
-          <div style={{ 
-            position: 'absolute', 
-            top: '50%', 
-            left: '50%', 
-            transform: 'translate(-50%, -50%)',
-            background: 'rgba(251, 191, 36, 0.9)',
-            color: '#78350f',
-            padding: '12px 20px',
-            borderRadius: '8px',
-            fontWeight: 'bold'
-          }}>
+          <div
+            style={{
+              position: "absolute",
+              top: "50%",
+              left: "50%",
+              transform: "translate(-50%, -50%)",
+              background: "rgba(251, 191, 36, 0.9)",
+              color: "#78350f",
+              padding: "12px 20px",
+              borderRadius: "8px",
+              fontWeight: "bold",
+            }}
+          >
             Cargando modelos de IA...
           </div>
         )}
       </div>
 
-      <div style={{ textAlign: 'center', marginTop: '20px' }}>
-        <button 
+      {/* Calibración */}
+      {analysisMode !== ANALYSIS_MODES.BODY && (
+        <div style={{ textAlign: "center", marginBottom: "15px" }}>
+          {isCalibrated ? (
+            <div
+              style={{
+                display: "inline-flex",
+                gap: "10px",
+                alignItems: "center",
+              }}
+            >
+              <div
+                style={{
+                  padding: "8px 16px",
+                  background: "#dcfce7",
+                  color: "#166534",
+                  borderRadius: "8px",
+                  fontSize: "14px",
+                  fontWeight: "bold",
+                }}
+              >
+                ✅ Perfil calibrado activo
+              </div>
+              <button
+                onClick={handleRecalibrate}
+                style={{
+                  padding: "8px 16px",
+                  background: "#e2e8f0",
+                  color: "#64748b",
+                  border: "none",
+                  borderRadius: "8px",
+                  cursor: "pointer",
+                  fontSize: "13px",
+                }}
+              >
+                🔄 Recalibrar
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setShowCalibration(true)}
+              style={{
+                padding: "12px 24px",
+                background: "linear-gradient(135deg, #667eea 0%, #764ba2 100%)",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontSize: "15px",
+                fontWeight: "bold",
+                boxShadow: "0 4px 12px rgba(102, 126, 234, 0.4)",
+              }}
+            >
+              🎯 Calibrar Perfil (Recomendado)
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Botón de captura */}
+      <div style={{ textAlign: "center", marginTop: "20px" }}>
+        <button
           onClick={startCapture}
           disabled={isCapturing || !modelsLoaded}
-          style={{ 
-            padding: '14px 28px',
-            fontSize: '16px',
-            fontWeight: 'bold',
-            background: isCapturing ? '#dc2626' : !modelsLoaded ? '#94a3b8' : '#0f172a',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: isCapturing || !modelsLoaded ? 'not-allowed' : 'pointer',
-            minWidth: '350px'
+          style={{
+            padding: "14px 28px",
+            fontSize: "16px",
+            fontWeight: "bold",
+            background: isCapturing
+              ? "#dc2626"
+              : !modelsLoaded
+                ? "#94a3b8"
+                : "#0f172a",
+            color: "white",
+            border: "none",
+            borderRadius: "8px",
+            cursor: isCapturing || !modelsLoaded ? "not-allowed" : "pointer",
+            minWidth: "350px",
           }}
         >
-          {isCapturing 
-            ? `🔴 Capturando... ${captureProgress.toFixed(0)}%` 
-            : !modelsLoaded 
-              ? 'Cargando modelos...'
-              : '📷 Iniciar Captura Completa (10 seg)'}
+          {isCapturing
+            ? `🔴 Capturando... ${captureProgress.toFixed(0)}%`
+            : !modelsLoaded
+              ? "Cargando modelos..."
+              : `📷 Iniciar Captura ${modeConfig[analysisMode].label} (10 seg)`}
         </button>
       </div>
 
+      {/* Historial */}
       {sessions.length > 0 && (
-        <div style={{ marginTop: '40px' }}>
-          <h3 style={{ color: '#1e293b' }}>📂 Sesiones Guardadas ({sessions.length})</h3>
-          <div style={{ display: 'grid', gap: '10px' }}>
-            {sessions.map(session => (
-              <div 
+        <div style={{ marginTop: "40px" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: "15px",
+            }}
+          >
+            <h3 style={{ margin: 0, color: "#1e293b" }}>
+              📂 Historial ({sessions.length})
+            </h3>
+            <button
+              onClick={() => setDeleteConfirm({ type: "all" })}
+              style={{
+                padding: "8px 16px",
+                background: "#fee2e2",
+                color: "#991b1b",
+                border: "1px solid #fecaca",
+                borderRadius: "6px",
+                cursor: "pointer",
+                fontSize: "13px",
+                fontWeight: "bold",
+              }}
+            >
+              🗑️ Limpiar todo
+            </button>
+          </div>
+          <div style={{ display: "grid", gap: "10px" }}>
+            {sessions.map((session) => (
+              <div
                 key={session.id}
-                style={{ 
-                  background: '#f8fafc',
-                  padding: '16px',
-                  borderRadius: '8px',
-                  border: '1px solid #e2e8f0'
+                style={{
+                  background: "#f8fafc",
+                  padding: "16px",
+                  borderRadius: "8px",
+                  border: "1px solid #e2e8f0",
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    marginBottom: "12px",
+                  }}
+                >
                   <div>
-                    <div style={{ fontWeight: 'bold', fontSize: '15px' }}>Sesión #{session.id}</div>
-                    <div style={{ fontSize: '12px', color: '#64748b' }}>
-                      {new Date(session.createdAt).toLocaleString()} | {session.raw_frames?.length || 0} frames
+                    <div style={{ fontWeight: "bold", fontSize: "15px" }}>
+                      Sesión #{session.id}
+                      <span
+                        style={{
+                          marginLeft: "8px",
+                          fontSize: "11px",
+                          padding: "2px 8px",
+                          borderRadius: "4px",
+                          background:
+                            modeConfig[session.analysisMode]?.color ||
+                            "#64748b",
+                          color: "white",
+                        }}
+                      >
+                        {modeConfig[session.analysisMode]?.icon}{" "}
+                        {modeConfig[session.analysisMode]?.label}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "12px", color: "#64748b" }}>
+                      {new Date(session.createdAt).toLocaleString()} |{" "}
+                      {session.raw_frames?.length || 0} frames
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: '8px' }}>
+                  <div style={{ display: "flex", gap: "8px" }}>
                     <button
                       onClick={() => viewDashboard(session.id)}
-                      style={{ 
-                        padding: '10px 20px',
-                        background: '#667eea',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        fontSize: '14px',
-                        fontWeight: 'bold'
+                      style={{
+                        padding: "8px 14px",
+                        background: "#667eea",
+                        color: "white",
+                        border: "none",
+                        borderRadius: "6px",
+                        cursor: "pointer",
+                        fontSize: "13px",
                       }}
                     >
-                      📊 Ver Dashboard
+                      📊 Ver
                     </button>
                     <button
                       onClick={() => exportSession(session.id)}
-                      style={{ 
-                        padding: '10px 20px',
-                        background: '#10b981',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        fontSize: '14px',
-                        fontWeight: 'bold'
+                      style={{
+                        padding: "8px 14px",
+                        background: "#10b981",
+                        color: "white",
+                        border: "none",
+                        borderRadius: "6px",
+                        cursor: "pointer",
+                        fontSize: "13px",
                       }}
                     >
-                      📥 Exportar JSON
+                      📥
+                    </button>
+                    <button
+                      onClick={() =>
+                        setDeleteConfirm({ type: "single", id: session.id })
+                      }
+                      style={{
+                        padding: "8px 14px",
+                        background: "#fee2e2",
+                        color: "#991b1b",
+                        border: "1px solid #fecaca",
+                        borderRadius: "6px",
+                        cursor: "pointer",
+                        fontSize: "13px",
+                      }}
+                    >
+                      🗑️
                     </button>
                   </div>
                 </div>
-                
-                {session.summary_metrics && (
-                  <div style={{ 
-                    display: 'grid', 
-                    gridTemplateColumns: 'repeat(4, 1fr)', 
-                    gap: '10px',
-                    fontSize: '11px',
-                    background: 'white',
-                    padding: '10px',
-                    borderRadius: '6px'
-                  }}>
-                    <div>
-                      <div style={{ color: '#64748b' }}>Parpadeos</div>
-                      <div style={{ fontWeight: 'bold', fontSize: '14px' }}>
-                        {session.summary_metrics.facial.blink_count}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#64748b' }}>Forward Head</div>
-                      <div style={{ fontWeight: 'bold', fontSize: '14px' }}>
-                        {session.summary_metrics.posture.forward_head_angle_mean}°
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#64748b' }}>Emoción</div>
-                      <div style={{ 
-                        fontWeight: 'bold', 
-                        fontSize: '14px',
-                        textTransform: 'capitalize',
-                        color: emotionColors[session.summary_metrics.emotional.predominant] || '#1e293b'
-                      }}>
-                        {session.summary_metrics.emotional.predominant}
-                      </div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#64748b' }}>Calidad</div>
-                      <div style={{ fontWeight: 'bold', fontSize: '14px', color: '#10b981' }}>
-                        {session.summary_metrics.quality.capture_quality}
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             ))}
           </div>
         </div>
       )}
 
+      {/* Modal de confirmación de eliminación */}
+      {deleteConfirm && (
+        <div
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: "rgba(0,0,0,0.6)",
+            zIndex: 3000,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <div
+            style={{
+              background: "white",
+              borderRadius: "12px",
+              padding: "24px",
+              maxWidth: "400px",
+              width: "90%",
+            }}
+          >
+            <h3 style={{ marginTop: 0, color: "#1e293b" }}>
+              ⚠️ Confirmar eliminación
+            </h3>
+            <p style={{ color: "#64748b", marginBottom: "20px" }}>
+              {deleteConfirm.type === "all"
+                ? "¿Seguro que deseas eliminar TODAS las sesiones? Esta acción no se puede deshacer."
+                : "¿Seguro que deseas eliminar esta sesión? Esta acción no se puede deshacer."}
+            </p>
+            <div
+              style={{
+                display: "flex",
+                gap: "10px",
+                justifyContent: "flex-end",
+              }}
+            >
+              <button
+                onClick={() => setDeleteConfirm(null)}
+                style={{
+                  padding: "10px 20px",
+                  background: "#e2e8f0",
+                  color: "#64748b",
+                  border: "none",
+                  borderRadius: "6px",
+                  cursor: "pointer",
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={() =>
+                  deleteConfirm.type === "all"
+                    ? handleDeleteAll()
+                    : handleDeleteSession(deleteConfirm.id)
+                }
+                style={{
+                  padding: "10px 20px",
+                  background: "#dc2626",
+                  color: "white",
+                  border: "none",
+                  borderRadius: "6px",
+                  cursor: "pointer",
+                  fontWeight: "bold",
+                }}
+              >
+                Sí, eliminar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {selectedSession && (
-        <SessionDashboard 
-          session={selectedSession} 
+        <SessionDashboard
+          session={selectedSession}
           onClose={() => setSelectedSession(null)}
         />
       )}
+
+      {/* Import dinámico del wizard (solo se carga cuando se necesita) */}
+      {showCalibration && (
+        <CalibrationWizardLoader
+          onClose={() => setShowCalibration(false)}
+          onComplete={handleCalibrationComplete}
+        />
+      )}
+
+      {/* Botón flotante de ayuda */}
+      <MetricLegend />
     </div>
+  );
+};
+
+const CalibrationWizardLoader = ({ onClose, onComplete }) => {
+  const [landmarker, setLandmarker] = useState(null);
+
+  useEffect(() => {
+    const init = async () => {
+      const { FaceLandmarker, FilesetResolver } =
+        await import("@mediapipe/tasks-vision");
+      const filesetResolver = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm",
+      );
+      const fl = await FaceLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+          delegate: "GPU",
+        },
+        runningMode: "VIDEO",
+        numFaces: 1,
+      });
+      setLandmarker(fl);
+    };
+    init();
+    return () => {
+      if (landmarker) landmarker.close();
+    };
+  }, []);
+
+  if (!landmarker) {
+    return (
+      <div
+        style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: "rgba(0,0,0,0.9)",
+          zIndex: 2000,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: "white",
+          fontSize: "20px",
+        }}
+      >
+        Cargando módulo de calibración...
+      </div>
+    );
+  }
+
+  return (
+    <CalibrationWizard
+      faceLandmarker={landmarker}
+      onClose={onClose}
+      onComplete={onComplete}
+    />
+  );
+};
+
+// Wrapper para cargar el wizard solo cuando se necesita
+const CalibrationWrapper = ({ onClose, onComplete }) => {
+  const [landmarker, setLandmarker] = useState(null);
+
+  useEffect(() => {
+    const init = async () => {
+      const { FaceLandmarker, FilesetResolver } =
+        await import("@mediapipe/tasks-vision");
+      const filesetResolver = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm",
+      );
+      const fl = await FaceLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+          delegate: "GPU",
+        },
+        runningMode: "VIDEO",
+        numFaces: 1,
+      });
+      setLandmarker(fl);
+    };
+    init();
+    return () => {
+      if (landmarker) landmarker.close();
+    };
+  }, []);
+
+  if (!landmarker) return null;
+
+  // Importar dinámicamente
+  const CalibrationWizard = require("./CalibrationWizard").default;
+  return (
+    <CalibrationWizard
+      faceLandmarker={landmarker}
+      onClose={onClose}
+      onComplete={onComplete}
+    />
   );
 };
 
