@@ -16,6 +16,13 @@ import {
   Radar,
   Cell,
 } from "recharts";
+import {
+  interpretEmotionalState,
+  interpretSmileType,
+  interpretGaze,
+  detectSubtleEmotions,
+} from "../utils/emotionalInterpretation";
+import GazeIndicator from "./GazeIndicator";
 
 const MODES = {
   FACIAL: "facial",
@@ -273,132 +280,182 @@ const SessionDashboard = ({ session, onClose }) => {
           </button>
         </div>
 
-        {/* Resumen Ejecutivo - Condicionado por modo */}
-        <div
-          style={{
-            background: `linear-gradient(135deg, ${modeInfo.color} 0%, #764ba2 100%)`,
-            color: "white",
-            padding: "20px",
-            borderRadius: "12px",
-            marginBottom: "30px",
-          }}
-        >
-          <h3 style={{ marginTop: 0 }}>🎯 Resumen Ejecutivo</h3>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: `repeat(${showFacial && showBody ? 8 : 4}, 1fr)`,
-              gap: "15px",
-            }}
-          >
-            {/* Métricas Faciales */}
-            {showFacial && (
-              <>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>Emoción</div>
+        {/* Nueva Sección: Emoción Dominante Gigante */}
+        {showFacial &&
+          (() => {
+            const emotionalState = interpretEmotionalState(session);
+            const smileInfo = interpretSmileType(action_units);
+            const subtleEmotions = detectSubtleEmotions(session);
+
+            if (!emotionalState) return null;
+
+            return (
+              <div
+                style={{
+                  background: `linear-gradient(135deg, ${emotionalState.color}15 0%, ${emotionalState.color}05 100%)`,
+                  border: `2px solid ${emotionalState.color}30`,
+                  borderRadius: "20px",
+                  padding: "40px",
+                  marginBottom: "30px",
+                  textAlign: "center",
+                  position: "relative",
+                  overflow: "hidden",
+                }}
+              >
+                {/* Emoji Gigante */}
+                <div
+                  style={{
+                    fontSize: "120px",
+                    marginBottom: "20px",
+                    animation: "float 3s ease-in-out infinite",
+                  }}
+                >
+                  {emotionalState.emoji}
+                </div>
+
+                {/* Título del Estado Emocional */}
+                <h2
+                  style={{
+                    margin: "0 0 10px 0",
+                    fontSize: "36px",
+                    fontWeight: "bold",
+                    color: emotionalState.color,
+                  }}
+                >
+                  {emotionalState.title}
+                </h2>
+
+                {/* Subtítulo */}
+                <p
+                  style={{
+                    margin: "0 0 20px 0",
+                    fontSize: "18px",
+                    color: "#64748b",
+                  }}
+                >
+                  {emotionalState.subtitle}
+                </p>
+
+                {/* Barra de Confianza */}
+                <div
+                  style={{
+                    maxWidth: "400px",
+                    margin: "0 auto 30px",
+                    background: "#e2e8f0",
+                    borderRadius: "10px",
+                    height: "16px",
+                    overflow: "hidden",
+                  }}
+                >
                   <div
                     style={{
-                      fontSize: "20px",
+                      width: `${emotionalState.confidence}%`,
+                      height: "100%",
+                      background: emotionalState.color,
+                      transition: "width 1s ease",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "flex-end",
+                      paddingRight: "8px",
+                      fontSize: "11px",
+                      color: "white",
                       fontWeight: "bold",
-                      textTransform: "capitalize",
                     }}
                   >
-                    {emotional.predominant}
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {emotional.predominantPercentage}%
+                    {emotionalState.confidence}%
                   </div>
                 </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>
-                    Parpadeos
-                  </div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {facial.blink_count}
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {facial.blink_rate_per_minute}/min
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>Simetría</div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {(facial.symmetry_mean * 100).toFixed(0)}%
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {facial.indicators.facial_symmetry}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>
-                    Sonrisa Duchenne
-                  </div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {action_units
-                      ? (action_units.DuchenneSmile_mean * 100).toFixed(0)
-                      : 0}
-                    %
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {action_units?.DuchenneSmile_mean > 0.5
-                      ? "Genuina"
-                      : "Social"}
-                  </div>
-                </div>
-              </>
-            )}
 
-            {/* Métricas Corporales */}
-            {showBody && (
-              <>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>
-                    Forward Head
-                  </div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {posture.forward_head_angle_mean.toFixed(1)}°
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {posture.risk_assessment.cervical_risk}
-                  </div>
+                {/* Resumen Narrativo */}
+                <div
+                  style={{
+                    background: "white",
+                    borderRadius: "12px",
+                    padding: "20px",
+                    maxWidth: "700px",
+                    margin: "0 auto 20px",
+                    boxShadow: "0 4px 12px rgba(0,0,0,0.08)",
+                    fontSize: "15px",
+                    lineHeight: "1.6",
+                    color: "#1e293b",
+                  }}
+                >
+                  💬 {emotionalState.summary.replace(/\*\*/g, "")}
                 </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>
-                    Torso Lean
+
+                {/* Flags Detectados */}
+                {emotionalState.flags.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: "10px",
+                      justifyContent: "center",
+                      maxWidth: "700px",
+                      margin: "0 auto",
+                    }}
+                  >
+                    {emotionalState.flags.map((flag, idx) => (
+                      <span
+                        key={idx}
+                        style={{
+                          padding: "6px 14px",
+                          background: "white",
+                          border: `1px solid ${emotionalState.color}`,
+                          borderRadius: "20px",
+                          fontSize: "12px",
+                          color: emotionalState.color,
+                          fontWeight: "bold",
+                          textTransform: "capitalize",
+                        }}
+                      >
+                        {flag.replace(/_/g, " ")}
+                      </span>
+                    ))}
                   </div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {body ? body.torsoLean_mean.toFixed(1) : 0}°
+                )}
+
+                {/* Emociones Sutiles */}
+                {subtleEmotions.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: "20px",
+                      padding: "15px",
+                      background: "#fffbeb",
+                      borderRadius: "10px",
+                      border: "1px solid #fde68a",
+                      maxWidth: "700px",
+                      margin: "20px auto 0",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "14px",
+                        fontWeight: "bold",
+                        color: "#92400e",
+                        marginBottom: "8px",
+                      }}
+                    >
+                      🔍 Señales sutiles detectadas:
+                    </div>
+                    {subtleEmotions.map((subtle, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          fontSize: "13px",
+                          color: "#78350f",
+                          marginBottom: "4px",
+                        }}
+                      >
+                        {subtle.emoji} <strong>{subtle.label}:</strong>{" "}
+                        {subtle.description}
+                      </div>
+                    ))}
                   </div>
-                  <div style={{ fontSize: "12px" }}>
-                    {body && body.torsoLean_mean > 15 ? "Inclinado" : "Normal"}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>Codo Der</div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {body ? body.elbow_right_mean.toFixed(0) : 0}°
-                  </div>
-                  <div style={{ fontSize: "12px" }}>Ángulo flexión</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", opacity: 0.8 }}>Gaze</div>
-                  <div style={{ fontSize: "20px", fontWeight: "bold" }}>
-                    {showFacial
-                      ? gaze?.stability?.stability_level || "N/A"
-                      : "N/A"}
-                  </div>
-                  <div style={{ fontSize: "12px" }}>
-                    Score:{" "}
-                    {gaze?.stability?.stability_score
-                      ? (gaze.stability.stability_score * 100).toFixed(0)
-                      : 0}
-                    %
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+                )}
+              </div>
+            );
+          })()}
 
         {/* Grid de gráficos principales */}
         <div
@@ -1755,4 +1812,10 @@ const SessionDashboard = ({ session, onClose }) => {
   );
 };
 
+<style>{`
+  @keyframes float {
+    0%, 100% { transform: translateY(0px); }
+    50% { transform: translateY(-10px); }
+  }
+`}</style>;
 export default SessionDashboard;
