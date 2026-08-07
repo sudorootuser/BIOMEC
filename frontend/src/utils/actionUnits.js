@@ -67,35 +67,74 @@ const calculateAU04 = (landmarks) => {
 };
 
 /**
- * AU06: Cheek Raiser (Sonrisa Duchenne genuina)
+ * AU06: Cheek Raiser (Sonrisa Duchenne genuina) - VERSIÓN MEJORADA
+ * Detecta la elevación de mejillas que "aprieta" los ojos en sonrisas genuinas.
+ * Usa múltiples señales: compresión ojo-mejilla + arrugas + elevación.
  */
 const calculateAU06 = (landmarks) => {
   if (!landmarks || landmarks.length === 0) return 0;
   
-  const rightLowerEyelid = landmarks[145];
-  const leftLowerEyelid = landmarks[374];
-  const rightBrow = landmarks[105];
-  const leftBrow = landmarks[334];
-  const rightEyeInner = landmarks[133];
+  // Puntos clave
+  const rightLowerEyelid = landmarks[145];  // Párpado inferior derecho
+  const leftLowerEyelid = landmarks[374];   // Párpado inferior izquierdo
+  const rightUpperCheek = landmarks[50];    // Mejilla derecha superior
+  const leftUpperCheek = landmarks[280];    // Mejilla izquierda superior
+  const rightBrow = landmarks[105];         // Ceja derecha
+  const leftBrow = landmarks[334];          // Ceja izquierda
   const rightEyeOuter = landmarks[33];
-  const leftEyeInner = landmarks[362];
   const leftEyeOuter = landmarks[263];
+  const rightMouthCorner = landmarks[291];  // Comisura derecha
+  const leftMouthCorner = landmarks[61];    // Comisura izquierda
   
-  if (!rightLowerEyelid || !leftLowerEyelid || !rightBrow || !leftBrow) return 0;
+  if (!rightLowerEyelid || !leftLowerEyelid || !rightUpperCheek || !leftUpperCheek || 
+      !rightMouthCorner || !leftMouthCorner) {
+    return 0;
+  }
   
-  const rightEyeHeight = verticalDistance(rightBrow, rightLowerEyelid);
-  const leftEyeHeight = verticalDistance(leftBrow, leftLowerEyelid);
-  const rightEyeWidth = distance(rightEyeInner, rightEyeOuter);
-  const leftEyeWidth = distance(leftEyeInner, leftEyeOuter);
+  // SEÑAL 1: Distancia entre mejilla y párpado inferior
+  // En sonrisa genuina, la mejilla sube y se acerca al párpado
+  const rightCheekToEyelid = distance(rightUpperCheek, rightLowerEyelid);
+  const leftCheekToEyelid = distance(leftUpperCheek, leftLowerEyelid);
   
-  if (rightEyeWidth === 0 || leftEyeWidth === 0) return 0;
+  // Referencia: ancho del ojo para normalizar
+  const rightEyeWidth = distance(rightEyeOuter, landmarks[133]) || 0.1;
+  const leftEyeWidth = distance(leftEyeOuter, landmarks[362]) || 0.1;
   
-  const rightRatio = rightEyeHeight / rightEyeWidth;
-  const leftRatio = leftEyeHeight / leftEyeWidth;
+  // Ratio mejilla-ojo (menor = mejilla más cerca del ojo = AU06 activo)
+  const rightRatio = rightCheekToEyelid / rightEyeWidth;
+  const leftRatio = leftCheekToEyelid / leftEyeWidth;
   const avgRatio = (rightRatio + leftRatio) / 2;
   
-  const au06 = Math.min(1, Math.max(0, (0.5 - avgRatio) / 0.2));
-  return parseFloat(au06.toFixed(3));
+  // SEÑAL 2: Elevación de las comisuras (indicador de sonrisa fuerte)
+  // Las mejillas solo suben realmente cuando la sonrisa es intensa
+  const mouthElevation = Math.max(0, 
+    (landmarks[13].y - rightMouthCorner.y + landmarks[13].y - leftMouthCorner.y) / 2
+  );
+  const faceHeight = distance(landmarks[10], landmarks[152]) || 0.3;
+  const normalizedElevation = mouthElevation / faceHeight;
+  
+  // SEÑAL 3: Compresión del ojo (altura reducida)
+  const rightEyeHeight = verticalDistance(rightBrow, rightLowerEyelid);
+  const leftEyeHeight = verticalDistance(leftBrow, leftLowerEyelid);
+  const avgEyeHeight = (rightEyeHeight + leftEyeHeight) / 2;
+  const avgEyeWidth = (rightEyeWidth + leftEyeWidth) / 2;
+  const eyeCompression = avgEyeWidth > 0 ? 1 - (avgEyeHeight / (avgEyeWidth * 0.8)) : 0;
+  
+  // Combinar las 3 señales
+  // Señal 1: Ratio mejilla-ojo (inverso: menor ratio = más AU06)
+  const cheekScore = Math.min(1, Math.max(0, (0.7 - avgRatio) / 0.4));
+  
+  // Señal 2: Elevación de comisuras (más elevación = más AU06 probable)
+  const elevationScore = Math.min(1, Math.max(0, normalizedElevation / 0.05));
+  
+  // Señal 3: Compresión del ojo (más compresión = más AU06)
+  const compressionScore = Math.min(1, Math.max(0, eyeCompression / 0.4));
+  
+  // Peso: Señal 1 (40%), Señal 2 (35%), Señal 3 (25%)
+  // La elevación es importante porque sin sonrisa fuerte no hay Duchenne real
+  const au06 = (cheekScore * 0.4) + (elevationScore * 0.35) + (compressionScore * 0.25);
+  
+  return parseFloat(Math.min(1, Math.max(0, au06)).toFixed(3));
 };
 
 /**

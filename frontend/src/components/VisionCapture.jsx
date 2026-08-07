@@ -71,6 +71,7 @@ const VisionCapture = () => {
   const drawingUtilsRef = useRef(null);
   const animationFrameRef = useRef(null);
   const isRunningRef = useRef(false);
+  const isCapturingRef = useRef(false);
 
   const [isCapturing, setIsCapturing] = useState(false);
   const [modelsLoaded, setModelsLoaded] = useState(false);
@@ -105,13 +106,13 @@ const VisionCapture = () => {
   const captureStartTimeRef = useRef(0);
 
   const smoothersRef = useRef({
-    headTilt: new ExponentialSmoothing(0.3),
-    forwardHead: new ExponentialSmoothing(0.3),
-    smile: new ExponentialSmoothing(0.4),
-    browTension: new ExponentialSmoothing(0.4),
-    gazeX: new ExponentialSmoothing(0.3),
-    gazeY: new ExponentialSmoothing(0.3),
-    torsoLean: new ExponentialSmoothing(0.3),
+    headTilt: new ExponentialSmoothing(0.6), // Más reactivo
+    forwardHead: new ExponentialSmoothing(0.6), // Más reactivo
+    smile: new ExponentialSmoothing(0.5),
+    browTension: new ExponentialSmoothing(0.5),
+    gazeX: new ExponentialSmoothing(0.4),
+    gazeY: new ExponentialSmoothing(0.4),
+    torsoLean: new ExponentialSmoothing(0.5),
   });
 
   const [liveMetrics, setLiveMetrics] = useState({
@@ -503,6 +504,19 @@ const VisionCapture = () => {
   const startCapture = async () => {
     if (isCapturing) return;
 
+    // 🔒 Protección contra múltiples capturas simultáneas
+    if (isCapturingRef.current || isCapturing) {
+      console.warn("⚠️ Captura ya en progreso, ignorando...");
+      return;
+    }
+
+    // 🔒 Limpiar cualquier intervalo previo
+    if (captureIntervalRef.current) {
+      clearInterval(captureIntervalRef.current);
+      captureIntervalRef.current = null;
+    }
+
+    isCapturingRef.current = true;
     setIsCapturing(true);
     setCaptureProgress(0);
     framesRef.current = [];
@@ -620,13 +634,21 @@ const VisionCapture = () => {
   };
 
   const stopCapture = async () => {
-    if (captureIntervalRef.current) {
-      clearInterval(captureIntervalRef.current);
-      captureIntervalRef.current = null;
-    }
-
-    setIsCapturing(false);
-    setCaptureProgress(0);
+  // Evitar ejecuciones duplicadas
+  if (!isCapturingRef.current) {
+    console.warn("⚠️ stopCapture llamado sin captura activa");
+    return;
+  }
+  
+  isCapturingRef.current = false; 
+  
+  if (captureIntervalRef.current) {
+    clearInterval(captureIntervalRef.current);
+    captureIntervalRef.current = null;
+  }
+  
+  setIsCapturing(false);
+  setCaptureProgress(0);
 
     const duration = getDuration(captureStartTimeRef.current);
     const summaryMetrics = calculateSummaryMetrics(duration);

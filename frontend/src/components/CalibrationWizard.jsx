@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import Webcam from "react-webcam";
 import { FaceLandmarker, DrawingUtils } from "@mediapipe/tasks-vision";
 import { calculateActionUnits } from "../utils/actionUnits";
@@ -6,9 +6,92 @@ import { calculateIrisPosition } from "../utils/gazeTracking";
 import { calculateAllPostureMetrics } from "../utils/postureMetrics";
 import { saveCalibrationProfile } from "../utils/calibrationStorage";
 
-// Estados de la máquina de estados
+// ===== SISTEMA DE SONIDOS CON LIMPIEZA =====
+let audioContext = null;
+const pendingTimeouts = new Set(); // 🔒 Rastrear todos los timeouts de sonido
+
+const getAudioContext = () => {
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioContext.state === "suspended") {
+    audioContext.resume();
+  }
+  return audioContext;
+};
+
+const playBeep = (
+  frequency = 440,
+  duration = 0.15,
+  type = "sine",
+  volume = 0.3,
+) => {
+  try {
+    if (!audioContext) return; // No reproducir si ya se cerró
+    const ctx = getAudioContext();
+    const oscillator = ctx.createOscillator();
+    const gainNode = ctx.createGain();
+    oscillator.connect(gainNode);
+    gainNode.connect(ctx.destination);
+    oscillator.type = type;
+    oscillator.frequency.setValueAtTime(frequency, ctx.currentTime);
+    gainNode.gain.setValueAtTime(0, ctx.currentTime);
+    gainNode.gain.linearRampToValueAtTime(volume, ctx.currentTime + 0.01);
+    gainNode.gain.exponentialRampToValueAtTime(
+      0.001,
+      ctx.currentTime + duration,
+    );
+    oscillator.start(ctx.currentTime);
+    oscillator.stop(ctx.currentTime + duration);
+  } catch (e) {
+    console.warn("Audio error:", e);
+  }
+};
+
+const playWithTimeout = (callback, delay) => {
+  const id = setTimeout(() => {
+    pendingTimeouts.delete(id);
+    callback();
+  }, delay);
+  pendingTimeouts.add(id);
+  return id;
+};
+
+const playCountdownBeep = () => playBeep(600, 0.1, "sine", 0.2);
+
+const playStartSound = () => {
+  playBeep(800, 0.15, "sine", 0.3);
+  playWithTimeout(() => playBeep(1000, 0.15, "sine", 0.3), 150);
+};
+
+const playEndSound = () => {
+  playBeep(1000, 0.15, "sine", 0.3);
+  playWithTimeout(() => playBeep(800, 0.15, "sine", 0.3), 150);
+};
+
+const playSuccessSound = () => {
+  playBeep(523.25, 0.15, "sine", 0.3);
+  playWithTimeout(() => playBeep(659.25, 0.15, "sine", 0.3), 150);
+  playWithTimeout(() => playBeep(783.99, 0.15, "sine", 0.3), 300);
+  playWithTimeout(() => playBeep(1046.5, 0.3, "sine", 0.3), 450);
+};
+
+const playPhaseChangeSound = () => playBeep(700, 0.12, "triangle", 0.25);
+
+// 🔒 Función para cerrar audio completamente
+const closeAudioContext = () => {
+  pendingTimeouts.forEach((id) => clearTimeout(id));
+  pendingTimeouts.clear();
+  if (audioContext) {
+    audioContext.close().catch(() => {});
+    audioContext = null;
+  }
+};
+
+// ===== ESTADOS Y PASOS =====
 const STATES = {
   INTRO: "intro",
+  READY: "ready", // 🆕 Nueva fase: "Prepárate" antes del countdown
   COUNTDOWN: "countdown",
   CAPTURING: "capturing",
   TRANSITION: "transition",
@@ -69,32 +152,43 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
   const webcamRef = useRef(null);
   const canvasRef = useRef(null);
   const animationFrameRef = useRef(null);
-  const timeoutsRef = useRef([]);
 
   const [phase, setPhase] = useState(STATES.INTRO);
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [countdown, setCountdown] = useState(3);
   const [progress, setProgress] = useState(0);
 
-  // Refs para acceso seguro en closures
+  // Refs robustas
   const currentStepIndexRef = useRef(0);
   const capturedDataRef = useRef({});
   const framesBufferRef = useRef([]);
+  const isProcessingRef = useRef(false);
+  const countdownIntervalRef = useRef(null);
+  const progressIntervalRef = useRef(null);
+  const transitionTimeoutRef = useRef(null);
+  const readyTimeoutRef = useRef(null);
 
   const currentStep = STEPS[currentStepIndex] || STEPS[0];
 
-  // Limpiar todos los timeouts al desmontar
+  // 🔒 Limpieza total al desmontar (incluye audio)
   useEffect(() => {
     return () => {
-      timeoutsRef.current.forEach((t) => clearTimeout(t));
-      timeoutsRef.current = [];
-      if (animationFrameRef.current) {
+      if (countdownIntervalRef.current)
+        clearInterval(countdownIntervalRef.current);
+      if (progressIntervalRef.current)
+        clearInterval(progressIntervalRef.current);
+      if (transitionTimeoutRef.current)
+        clearTimeout(transitionTimeoutRef.current);
+      if (readyTimeoutRef.current) clearTimeout(readyTimeoutRef.current);
+      if (animationFrameRef.current)
         cancelAnimationFrame(animationFrameRef.current);
-      }
+
+      // 🔇 Cerrar audio completamente
+      closeAudioContext();
     };
   }, []);
 
-  // Loop de dibujo (solo cuando no estamos en INTRO)
+  // Loop de dibujo
   useEffect(() => {
     if (!faceLandmarker || phase === STATES.INTRO) return;
 
@@ -133,7 +227,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               { color: "#667eea80", lineWidth: 0.5 },
             );
 
-            // Capturar frame si estamos en fase CAPTURING
             if (phase === STATES.CAPTURING) {
               framesBufferRef.current.push({
                 timestamp: Date.now(),
@@ -162,53 +255,97 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
     };
   }, [faceLandmarker, phase]);
 
-  // Orquestador de fases
-  const startStep = (stepIndex) => {
-    currentStepIndexRef.current = stepIndex;
-    setCurrentStepIndex(stepIndex);
-    framesBufferRef.current = [];
-    setCountdown(3);
-    setProgress(0);
-    setPhase(STATES.COUNTDOWN);
+  // 🔒 Limpieza de intervals
+  const cleanupIntervals = useCallback(() => {
+    if (countdownIntervalRef.current) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+    if (progressIntervalRef.current) {
+      clearInterval(progressIntervalRef.current);
+      progressIntervalRef.current = null;
+    }
+    if (transitionTimeoutRef.current) {
+      clearTimeout(transitionTimeoutRef.current);
+      transitionTimeoutRef.current = null;
+    }
+    if (readyTimeoutRef.current) {
+      clearTimeout(readyTimeoutRef.current);
+      readyTimeoutRef.current = null;
+    }
+  }, []);
 
-    // Cuenta regresiva: 3, 2, 1
-    const countdownInterval = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(countdownInterval);
-          startCapture();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+  // 🆕 Iniciar una nueva fase con "ready delay"
+  const startStep = useCallback(
+    (stepIndex) => {
+      if (isProcessingRef.current) return;
 
-    timeoutsRef.current.push(countdownInterval);
-  };
+      cleanupIntervals();
 
-  const startCapture = () => {
+      currentStepIndexRef.current = stepIndex;
+      setCurrentStepIndex(stepIndex);
+      framesBufferRef.current = [];
+      setProgress(0);
+
+      // 🔊 Sonido de cambio de fase
+      playPhaseChangeSound();
+
+      // 🆕 Fase READY: mostrar el título durante 1.5 segundos antes del countdown
+      setPhase(STATES.READY);
+
+      readyTimeoutRef.current = setTimeout(() => {
+        // Después del ready, iniciar countdown
+        setCountdown(3);
+        setPhase(STATES.COUNTDOWN);
+
+        // Countdown: 3, 2, 1, luego captura
+        let count = 3;
+        countdownIntervalRef.current = setInterval(() => {
+          count -= 1;
+
+          if (count <= 0) {
+            clearInterval(countdownIntervalRef.current);
+            countdownIntervalRef.current = null;
+            setCountdown(0);
+            startCapture();
+          } else {
+            setCountdown(count);
+            playCountdownBeep();
+          }
+        }, 1000);
+      }, 1500); // 1.5 segundos de "ready" para leer el título
+    },
+    [cleanupIntervals],
+  );
+
+  const startCapture = useCallback(() => {
     setPhase(STATES.CAPTURING);
     framesBufferRef.current = [];
+
+    // 🔊 Sonido de inicio de captura
+    playStartSound();
 
     const step = STEPS[currentStepIndexRef.current];
     const duration = step.duration * 1000;
     const startTime = Date.now();
 
-    const progressInterval = setInterval(() => {
+    progressIntervalRef.current = setInterval(() => {
       const elapsed = Date.now() - startTime;
       const pct = Math.min(100, (elapsed / duration) * 100);
       setProgress(pct);
 
       if (elapsed >= duration) {
-        clearInterval(progressInterval);
+        clearInterval(progressIntervalRef.current);
+        progressIntervalRef.current = null;
         finishCapture();
       }
     }, 50);
+  }, []);
 
-    timeoutsRef.current.push(progressInterval);
-  };
+  const finishCapture = useCallback(() => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
 
-  const finishCapture = () => {
     const step = STEPS[currentStepIndexRef.current];
     const frames = [...framesBufferRef.current];
 
@@ -217,21 +354,24 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
       `✅ Fase "${step.id}" completada: ${frames.length} frames capturados`,
     );
 
+    // 🔊 Sonido de fin de captura
+    playEndSound();
+
     setPhase(STATES.TRANSITION);
 
-    // Avanzar al siguiente paso
-    const timeout = setTimeout(() => {
+    // ⏱️ Aumentar pausa entre fases a 2 segundos para que el usuario se prepare
+    transitionTimeoutRef.current = setTimeout(() => {
+      isProcessingRef.current = false;
+
       if (currentStepIndexRef.current < STEPS.length - 1) {
         startStep(currentStepIndexRef.current + 1);
       } else {
         processCalibration();
       }
-    }, 800);
+    }, 2000); // 🔒 Aumentado de 1000ms a 2000ms
+  }, [startStep]);
 
-    timeoutsRef.current.push(timeout);
-  };
-
-  const processCalibration = () => {
+  const processCalibration = useCallback(() => {
     setPhase(STATES.PROCESSING);
     console.log("🔧 Procesando calibración...", capturedDataRef.current);
 
@@ -268,12 +408,15 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
       const success = saveCalibrationProfile(profile);
 
       if (success) {
+        // 🔊 Melodía de éxito
+        playSuccessSound();
+
         setTimeout(() => {
           alert(
             "✅ ¡Calibración completada!\n\nTu perfil personalizado ha sido guardado.\nLas próximas capturas usarán esta calibración para mayor precisión.",
           );
           onComplete(profile);
-        }, 500);
+        }, 1000); // Aumentado de 800ms a 1000ms
       } else {
         alert("❌ Error guardando la calibración.");
         onClose();
@@ -283,13 +426,12 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
       alert("❌ Error procesando la calibración: " + error.message);
       onClose();
     }
-  };
+  }, [onComplete, onClose]);
 
-  // Helpers
+  // Helpers (sin cambios)
   const calculatePostureBaseline = (frames) => {
     if (!frames || frames.length === 0)
       return { headTilt: 0, forwardHead: 10, shoulderAsymmetry: 0.02 };
-
     const avgHeadTilt =
       frames.reduce((sum, f) => sum + (f.posture?.headTilt || 0), 0) /
       frames.length;
@@ -301,7 +443,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
         (sum, f) => sum + (f.posture?.shoulderAsymmetry || 0.02),
         0,
       ) / frames.length;
-
     return {
       headTilt: parseFloat(avgHeadTilt.toFixed(2)),
       forwardHead: parseFloat(avgForward.toFixed(2)),
@@ -313,26 +454,21 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
     const getAvgIris = (frames) => {
       if (!frames || frames.length === 0) return { x: 0, y: 0 };
       const avgX =
-        frames.reduce((sum, f) => {
-          const right = f.irisRight?.x || 0;
-          const left = f.irisLeft?.x || 0;
-          return sum + (right + left) / 2;
-        }, 0) / frames.length;
+        frames.reduce(
+          (sum, f) => sum + ((f.irisRight?.x || 0) + (f.irisLeft?.x || 0)) / 2,
+          0,
+        ) / frames.length;
       const avgY =
-        frames.reduce((sum, f) => {
-          const right = f.irisRight?.y || 0;
-          const left = f.irisLeft?.y || 0;
-          return sum + (right + left) / 2;
-        }, 0) / frames.length;
+        frames.reduce(
+          (sum, f) => sum + ((f.irisRight?.y || 0) + (f.irisLeft?.y || 0)) / 2,
+          0,
+        ) / frames.length;
       return { x: avgX, y: avgY };
     };
-
     const leftPos = getAvgIris(leftFrames);
     const rightPos = getAvgIris(rightFrames);
     const neutralPos = getAvgIris(neutralFrames);
-
     const margin = 0.2;
-
     return {
       minX: parseFloat((Math.min(leftPos.x, neutralPos.x) - margin).toFixed(3)),
       maxX: parseFloat(
@@ -362,12 +498,10 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
         frames.length
       );
     };
-
     const getMaxAU = (frames, auKey) => {
       if (!frames || frames.length === 0) return 0;
       return Math.max(...frames.map((f) => f.actionUnits?.[auKey] || 0));
     };
-
     return {
       AU01: {
         baseline: getAvgAU(neutralFrames, "AU01"),
@@ -398,25 +532,28 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
 
   const calculateSmileMax = (smileFrames) => {
     if (!smileFrames || smileFrames.length === 0) return 0.7;
-    const maxSmile = Math.max(
-      ...smileFrames.map((f) => f.actionUnits?.AU12 || 0),
+    return Math.max(
+      Math.max(...smileFrames.map((f) => f.actionUnits?.AU12 || 0)),
+      0.5,
     );
-    return Math.max(maxSmile, 0.5);
   };
 
   const calculateFrownMax = (frownFrames) => {
     if (!frownFrames || frownFrames.length === 0) return 0.7;
-    const maxFrown = Math.max(
-      ...frownFrames.map((f) => f.actionUnits?.AU04 || 0),
+    return Math.max(
+      Math.max(...frownFrames.map((f) => f.actionUnits?.AU04 || 0)),
+      0.5,
     );
-    return Math.max(maxFrown, 0.5);
   };
 
   const handleStart = () => {
+    try {
+      getAudioContext();
+    } catch (e) {}
     startStep(0);
   };
 
-  // Render de INTRO
+  // Render INTRO
   if (phase === STATES.INTRO) {
     return (
       <div
@@ -457,11 +594,10 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               marginBottom: "30px",
             }}
           >
-            Este proceso tomará <strong>20 segundos</strong>. Capturaremos 6
-            expresiones faciales para personalizar la precisión del análisis a
-            tu rostro.
+            Este proceso tomará aproximadamente <strong>30 segundos</strong>.
+            Capturaremos 6 expresiones faciales para personalizar la precisión
+            del análisis a tu rostro.
           </p>
-
           <div
             style={{
               background: "#f8fafc",
@@ -497,7 +633,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               <div>😮 Sorpresa</div>
             </div>
           </div>
-
           <div
             style={{ display: "flex", gap: "10px", justifyContent: "center" }}
           >
@@ -536,7 +671,7 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
     );
   }
 
-  // Render de las fases activas
+  // Render fases activas
   return (
     <div
       style={{
@@ -563,7 +698,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
           boxShadow: "0 25px 50px rgba(0,0,0,0.5)",
         }}
       >
-        {/* Header */}
         <div
           style={{
             display: "flex",
@@ -573,12 +707,13 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
           }}
         >
           <h2 style={{ margin: 0, color: "#1e293b" }}>{currentStep.title}</h2>
-          <div style={{ fontSize: "14px", color: "#64748b" }}>
+          <div
+            style={{ fontSize: "14px", color: "#64748b", fontWeight: "bold" }}
+          >
             Paso {currentStepIndex + 1} de {STEPS.length}
           </div>
         </div>
 
-        {/* Barra de progreso general */}
         <div
           style={{
             height: "8px",
@@ -592,13 +727,12 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
             style={{
               height: "100%",
               background: "linear-gradient(90deg, #667eea 0%, #764ba2 100%)",
-              width: `${(currentStepIndex / STEPS.length) * 100}%`,
+              width: `${((currentStepIndex + 1) / STEPS.length) * 100}%`,
               transition: "width 0.3s ease",
             }}
           />
         </div>
 
-        {/* Video/Canvas */}
         <div
           style={{
             position: "relative",
@@ -626,8 +760,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               height: "100%",
             }}
           />
-
-          {/* Overlay */}
           <div
             style={{
               position: "absolute",
@@ -638,6 +770,18 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               pointerEvents: "none",
             }}
           >
+            {phase === STATES.READY && (
+              <div
+                style={{
+                  fontSize: "24px",
+                  fontWeight: "bold",
+                  color: "#fbbf24",
+                  textShadow: "0 4px 20px rgba(0,0,0,0.8)",
+                }}
+              >
+                Prepárate...
+              </div>
+            )}
             {phase === STATES.COUNTDOWN && (
               <div
                 style={{
@@ -685,8 +829,6 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
               </div>
             )}
           </div>
-
-          {/* Barra de progreso de captura */}
           {phase === STATES.CAPTURING && (
             <div
               style={{
@@ -710,36 +852,40 @@ const CalibrationWizard = ({ faceLandmarker, onClose, onComplete }) => {
           )}
         </div>
 
-        {/* Instrucción */}
         <div
           style={{
             textAlign: "center",
             marginTop: "20px",
             padding: "15px",
             background:
-              phase === STATES.COUNTDOWN
+              phase === STATES.READY
                 ? "#fef3c7"
-                : phase === STATES.CAPTURING
-                  ? "#f0f9ff"
-                  : "#dcfce7",
+                : phase === STATES.COUNTDOWN
+                  ? "#fef3c7"
+                  : phase === STATES.CAPTURING
+                    ? "#f0f9ff"
+                    : "#dcfce7",
             borderRadius: "8px",
             fontSize: "16px",
             color:
-              phase === STATES.COUNTDOWN
-                ? "#78350f"
-                : phase === STATES.CAPTURING
-                  ? "#0c4a6e"
-                  : "#166534",
+              phase === STATES.READY
+                ? "#92400e"
+                : phase === STATES.COUNTDOWN
+                  ? "#78350f"
+                  : phase === STATES.CAPTURING
+                    ? "#0c4a6e"
+                    : "#166534",
           }}
         >
+          {phase === STATES.READY && "📋 Lee la instrucción y prepárate..."}
           {phase === STATES.COUNTDOWN && `Prepárate en ${countdown}...`}
           {phase === STATES.CAPTURING && currentStep.instruction}
-          {phase === STATES.TRANSITION && "✓ Captura completada"}
+          {phase === STATES.TRANSITION &&
+            "✓ Captura completada. Prepárate para la siguiente..."}
           {phase === STATES.PROCESSING &&
             "⏳ Procesando tu perfil personalizado..."}
         </div>
 
-        {/* Botón cancelar */}
         {phase !== STATES.PROCESSING && (
           <div style={{ textAlign: "center", marginTop: "20px" }}>
             <button

@@ -1248,86 +1248,92 @@ const SessionDashboard = ({ session, onClose }) => {
           </div>
         )}
 
-        {/* Grid de métricas detalladas - Condicionado */}
+        {/* Grid de métricas detalladas - Condicionado por modo */}
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: `repeat(${showFacial && showBody ? 4 : 3}, 1fr)`,
+            gridTemplateColumns: `repeat(${
+              showFacial && showBody ? 4 : showFacial ? 3 : showBody ? 3 : 2
+            }, 1fr)`,
             gap: "20px",
             marginBottom: "20px",
           }}
         >
-          {/* Postura (siempre visible) */}
-          <div
-            style={{
-              background: "#f8fafc",
-              padding: "20px",
-              borderRadius: "12px",
-            }}
-          >
-            <h3 style={{ marginTop: 0, color: "#1e293b" }}>
-              🦴 Análisis Postural
-            </h3>
-            <div style={{ fontSize: "13px" }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: "10px",
-                }}
-              >
-                <span>Forward Head:</span>
-                <strong>{posture.forward_head_angle_mean.toFixed(1)}°</strong>
-              </div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: "10px",
-                }}
-              >
-                <span>Inclinación Media:</span>
-                <strong>{posture.head_tilt_mean.toFixed(1)}°</strong>
-              </div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: "10px",
-                }}
-              >
-                <span>Varianza Cabeza:</span>
-                <strong>{posture.head_movement_variance.toFixed(2)}</strong>
-              </div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: "10px",
-                }}
-              >
-                <span>Agitación:</span>
-                <strong>{posture.risk_assessment.movement_agitation}</strong>
-              </div>
-              <div
-                style={{
-                  marginTop: "15px",
-                  padding: "10px",
-                  background: getRiskColor(
-                    posture.risk_assessment.cervical_risk,
-                  ),
-                  color: "white",
-                  borderRadius: "6px",
-                  textAlign: "center",
-                  fontWeight: "bold",
-                }}
-              >
-                Riesgo Cervical: {posture.risk_assessment.cervical_risk}
+          {/* 🦴 Postura Cervical - SOLO si hay datos posturales reales */}
+          {(showBody || (posture && posture.forward_head_angle_mean !== 0)) && (
+            <div
+              style={{
+                background: "#f8fafc",
+                padding: "20px",
+                borderRadius: "12px",
+              }}
+            >
+              <h3 style={{ marginTop: 0, color: "#1e293b" }}>
+                {showFacial && !showBody
+                  ? "🦴 Postura Cervical"
+                  : "🦴 Análisis Postural"}
+              </h3>
+              <div style={{ fontSize: "13px" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    marginBottom: "10px",
+                  }}
+                >
+                  <span>Forward Head:</span>
+                  <strong>{posture.forward_head_angle_mean.toFixed(1)}°</strong>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    marginBottom: "10px",
+                  }}
+                >
+                  <span>Inclinación Media:</span>
+                  <strong>{posture.head_tilt_mean.toFixed(1)}°</strong>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    marginBottom: "10px",
+                  }}
+                >
+                  <span>Varianza Cabeza:</span>
+                  <strong>{posture.head_movement_variance.toFixed(2)}</strong>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    marginBottom: "10px",
+                  }}
+                >
+                  <span>Agitación:</span>
+                  <strong>{posture.risk_assessment.movement_agitation}</strong>
+                </div>
+                <div
+                  style={{
+                    marginTop: "15px",
+                    padding: "10px",
+                    background: getRiskColor(
+                      posture.risk_assessment.cervical_risk,
+                    ),
+                    color: "white",
+                    borderRadius: "6px",
+                    textAlign: "center",
+                    fontWeight: "bold",
+                  }}
+                >
+                  Riesgo Cervical: {posture.risk_assessment.cervical_risk}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
-          {/* Facial (solo facial) */}
+          {/* 👁️ Facial (solo si showFacial) */}
           {showFacial && (
             <div
               style={{
@@ -1439,7 +1445,7 @@ const SessionDashboard = ({ session, onClose }) => {
             </div>
           )}
 
-          {/* Simetría (solo facial) */}
+          {/* 🪞 Simetría (solo facial) */}
           {showFacial && (
             <div
               style={{
@@ -1517,7 +1523,7 @@ const SessionDashboard = ({ session, onClose }) => {
             </div>
           )}
 
-          {/* Corporal (solo corporal) */}
+          {/* 🦴 Corporal (solo corporal/ambos) */}
           {showBody && body && (
             <div
               style={{
@@ -1606,7 +1612,7 @@ const SessionDashboard = ({ session, onClose }) => {
             </div>
           )}
 
-          {/* Calidad (siempre visible) */}
+          {/* ✅ Calidad (siempre visible) */}
           <div
             style={{
               background: "#f8fafc",

@@ -9,9 +9,21 @@
 export const interpretEmotionalState = (sessionData) => {
   if (!sessionData || !sessionData.summary_metrics) {
     return null;
-  }
-
+    }
+  
   const { facial, action_units, gaze, emotional, posture } = sessionData.summary_metrics;
+
+        console.log('🎭 Valores crudos detectados:', {
+    emotion: emotional?.predominant,
+    confidence: emotional?.predominantPercentage,
+    AU12: action_units?.AU12_mean?.toFixed(3),
+    AU06: action_units?.AU06_mean?.toFixed(3),
+    AU04: action_units?.AU04_mean?.toFixed(3),
+    AU15: action_units?.AU15_mean?.toFixed(3),
+    Duchenne: action_units?.DuchenneSmile_mean?.toFixed(3),
+    gazeStability: gaze?.stability?.stability_level,
+    blinkRate: facial?.blink_rate_per_minute?.toFixed(1)
+  });
 
   // Extraer señales clave
   const dominantEmotion = emotional?.predominant || 'neutral';
@@ -46,111 +58,110 @@ export const interpretEmotionalState = (sessionData) => {
   };
 
   // 🎯 Detección de ALEGRÍA GENUINA (Sonrisa Duchenne)
-  if (duchenneSmile > 0.6 && smileIntensity > 0.5) {
-    interpretation = {
-      emoji: '😊',
-      title: 'Alegría Genuina',
-      subtitle: 'Sonrisa Duchenne auténtica',
-      color: '#10b981',
-      confidence: Math.round(duchenneSmile * 100),
-      smile_type: 'duchenne',
-      emotional_state: 'happy_genuine',
-      flags: ['sonrisa_genuina', 'afecto_positivo']
-    };
-  }
+if (duchenneSmile > 0.35 && smileIntensity > 0.3) {
+  interpretation = {
+    emoji: '😊',
+    title: 'Alegría Genuina',
+    subtitle: 'Sonrisa Duchenne auténtica',
+    color: '#10b981',
+    confidence: Math.round(duchenneSmile * 100),
+    smile_type: 'duchenne',
+    emotional_state: 'happy_genuine',
+    flags: ['sonrisa_genuina', 'afecto_positivo']
+  };
+}
   // 😐 Sonrisa social (no genuina)
-  else if (smileIntensity > 0.5 && cheekRaiser < 0.3) {
-    interpretation = {
-      emoji: '🙂',
-      title: 'Sonrisa Social',
-      subtitle: 'Posible sonrisa forzada o de cortesía',
-      color: '#f59e0b',
-      confidence: Math.round(smileIntensity * 100),
-      smile_type: 'social',
-      emotional_state: 'happy_social',
-      flags: ['sonrisa_social', 'posible_cortesía']
-    };
-  }
+else if (smileIntensity > 0.25 && cheekRaiser < 0.25) {
+  interpretation = {
+    emoji: '🙂',
+    title: 'Sonrisa Social',
+    subtitle: 'Posible sonrisa forzada o de cortesía',
+    color: '#f59e0b',
+    confidence: Math.round(smileIntensity * 100),
+    smile_type: 'social',
+    emotional_state: 'happy_social',
+    flags: ['sonrisa_social', 'posible_cortesía']
+  };
+}
   // 😔 TRISTEZA (comisuras caídas)
-  else if (lipDepressor > 0.4 || dominantEmotion === 'sad') {
-    interpretation = {
-      emoji: '😔',
-      title: 'Tristeza Detectada',
-      subtitle: 'Comisuras descendidas o expresión triste',
-      color: '#3b82f6',
-      confidence: Math.max(Math.round(lipDepressor * 100), Math.round(emotionConfidence)),
-      smile_type: 'none',
-      emotional_state: 'sad',
-      flags: ['tristeza', 'comisuras_caidas']
-    };
-  }
+else if (lipDepressor > 0.25 || dominantEmotion === 'sad') {
+  interpretation = {
+    emoji: '😔',
+    title: 'Tristeza Detectada',
+    subtitle: 'Comisuras descendidas o expresión triste',
+    color: '#3b82f6',
+    confidence: Math.max(Math.round(lipDepressor * 100), Math.round(emotionConfidence)),
+    smile_type: 'none',
+    emotional_state: 'sad',
+    flags: ['tristeza', 'comisuras_caidas']
+  };
+}
   // 😠 ENOJO/FRUSTRACIÓN
-  else if (frownIntensity > 0.5 && (chinRaiser > 0.3 || dominantEmotion === 'angry')) {
-    interpretation = {
-      emoji: '😠',
-      title: 'Enojo o Frustración',
-      subtitle: 'Tensión facial intensa con ceño fruncido',
-      color: '#dc2626',
-      confidence: Math.round((frownIntensity + chinRaiser) / 2 * 100),
-      smile_type: 'none',
-      emotional_state: 'angry',
-      flags: ['enojo', 'frustracion', 'tension_facial']
-    };
-  }
+else if (frownIntensity > 0.3 && (chinRaiser > 0.2 || dominantEmotion === 'angry')) {
+  interpretation = {
+    emoji: '😠',
+    title: 'Enojo o Frustración',
+    subtitle: 'Tensión facial intensa con ceño fruncido',
+    color: '#dc2626',
+    confidence: Math.round((frownIntensity + chinRaiser) / 2 * 100),
+    smile_type: 'none',
+    emotional_state: 'angry',
+    flags: ['enojo', 'frustracion', 'tension_facial']
+  };
+}
   // 😨 ANSIEDAD (mirada evasiva + tensión)
-  else if ((gazeAversion === 'ALTA' || gazeStability === 'BAJA') && browTension > 0.4) {
-    interpretation = {
-      emoji: '😨',
-      title: 'Posible Ansiedad',
-      subtitle: 'Mirada inestable con tensión facial',
-      color: '#f59e0b',
-      confidence: Math.round(browTension * 100),
-      smile_type: 'none',
-      emotional_state: 'anxious',
-      flags: ['ansiedad', 'mirada_evasiva', 'tension']
-    };
-  }
+ else if ((gazeAversion === 'ALTA' || gazeStability === 'BAJA' || blinkRate > 28) && browTension > 0.3) {
+  interpretation = {
+    emoji: '😨',
+    title: 'Posible Ansiedad',
+    subtitle: 'Mirada inestable con tensión facial',
+    color: '#f59e0b',
+    confidence: Math.round(browTension * 100),
+    smile_type: 'none',
+    emotional_state: 'anxious',
+    flags: ['ansiedad', 'mirada_evasiva', 'tension']
+  };
+}
   // 😮 SORPRESA
-  else if (browRaise > 0.6 && dominantEmotion === 'surprised') {
-    interpretation = {
-      emoji: '😮',
-      title: 'Sorpresa',
-      subtitle: 'Cejas elevadas con expresión de asombro',
-      color: '#8b5cf6',
-      confidence: Math.round(browRaise * 100),
-      smile_type: 'none',
-      emotional_state: 'surprised',
-      flags: ['sorpresa', 'asombro']
-    };
-  }
+else if (browRaise > 0.35 && (dominantEmotion === 'surprised' || browRaise > 0.5)) {
+  interpretation = {
+    emoji: '😮',
+    title: 'Sorpresa',
+    subtitle: 'Cejas elevadas con expresión de asombro',
+    color: '#8b5cf6',
+    confidence: Math.round(browRaise * 100),
+    smile_type: 'none',
+    emotional_state: 'surprised',
+    flags: ['sorpresa', 'asombro']
+  };
+}
   // 😶 AFECTO PLANO (poca expresividad)
-  else if (smileIntensity < 0.2 && frownIntensity < 0.2 && browRaise < 0.2 && lipDepressor < 0.2) {
-    interpretation = {
-      emoji: '😶',
-      title: 'Afecto Plano',
-      subtitle: 'Baja expresividad facial',
-      color: '#64748b',
-      confidence: 60,
-      smile_type: 'none',
-      emotional_state: 'flat_affect',
-      flags: ['afecto_plano', 'baja_expresividad']
-    };
-  }
+ else if (smileIntensity < 0.15 && frownIntensity < 0.15 && browRaise < 0.15 && lipDepressor < 0.15) {
+  interpretation = {
+    emoji: '😶',
+    title: 'Afecto Plano',
+    subtitle: 'Baja expresividad facial',
+    color: '#64748b',
+    confidence: 60,
+    smile_type: 'none',
+    emotional_state: 'flat_affect',
+    flags: ['afecto_plano', 'baja_expresividad']
+  };
+}
   // 😊 FELICIDAD GENERAL (dominante happy sin Duchenne)
-  else if (dominantEmotion === 'happy' && emotionConfidence > 60) {
-    interpretation = {
-      emoji: '😊',
-      title: 'Felicidad',
-      subtitle: 'Expresión positiva detectada',
-      color: '#10b981',
-      confidence: Math.round(emotionConfidence),
-      smile_type: smileIntensity > 0.5 ? 'social' : 'leve',
-      emotional_state: 'happy',
-      flags: ['felicidad', 'positivo']
-    };
-  }
+else if (dominantEmotion === 'happy' && emotionConfidence > 45) {
+  interpretation = {
+    emoji: '😊',
+    title: 'Felicidad',
+    subtitle: 'Expresión positiva detectada',
+    color: '#10b981',
+    confidence: Math.round(emotionConfidence),
+    smile_type: smileIntensity > 0.3 ? 'social' : 'leve',
+    emotional_state: 'happy',
+    flags: ['felicidad', 'positivo']
+  };
+}
 
-  // 🚩 Agregar flags adicionales basados en otras señales
   
   // Tristeza sutil (AU15 activo aunque emoción dominante sea otra)
   if (lipDepressor > 0.3 && interpretation.emotional_state !== 'sad') {
@@ -181,17 +192,20 @@ export const interpretEmotionalState = (sessionData) => {
 
 /**
  * Generar un resumen narrativo en una frase
- */
-const generateNarrativeSummary = (interpretation, sessionData) => {
+ */  
+  // Estado emocional
+  const generateNarrativeSummary = (interpretation, sessionData) => {
   const { facial, gaze, posture } = sessionData.summary_metrics;
   
   const parts = [];
   
-  // Estado emocional
+  // Estado emocional (AGREGAR ESTA NUEVA CONDICIÓN AL INICIO)
   if (interpretation.emotional_state === 'happy_genuine') {
-    parts.push('El usuario muestra una **sonrisa Duchenne genuina**, indicando afecto positivo auténtico');
+    parts.push('El usuario muestra una **sonrisa genuina intensa**, indicando afecto positivo auténtico');
+  } else if (interpretation.emotional_state === 'happy_mild') {
+    parts.push('El usuario presenta una **expresión positiva moderada** con signos de bienestar');
   } else if (interpretation.emotional_state === 'happy_social') {
-    parts.push('El usuario presenta una **sonrisa social**, posiblemente de cortesía o forzada');
+    parts.push('El usuario presenta una **sonrisa social**, expresión amable o de cortesía');
   } else if (interpretation.emotional_state === 'sad') {
     parts.push('El usuario presenta **expresiones de tristeza**, con comisuras descendidas');
   } else if (interpretation.emotional_state === 'angry') {
@@ -203,7 +217,7 @@ const generateNarrativeSummary = (interpretation, sessionData) => {
   } else {
     parts.push('El usuario mantiene un **estado emocional neutral**');
   }
-  
+    
   // Mirada
   const gazeStability = gaze?.stability?.stability_level;
   if (gazeStability === 'ALTA') {
@@ -229,14 +243,26 @@ const generateNarrativeSummary = (interpretation, sessionData) => {
 };
 
 /**
- * Interpretar tipo de sonrisa específicamente
+ * Interpretar tipo de sonrisa específicamente - VERSIÓN MEJORADA
  */
 export const interpretSmileType = (actionUnits) => {
   if (!actionUnits) return { type: 'none', label: 'Sin sonrisa', emoji: '😐' };
   
   const { AU12_mean, AU06_mean, DuchenneSmile_mean } = actionUnits;
+  const smileIntensity = AU12_mean || 0;
   
-  if (DuchenneSmile_mean > 0.6) {
+  // Sonrisa muy intensa (>55%) = casi seguro genuina
+  if (smileIntensity > 0.55) {
+    return {
+      type: 'duchenne',
+      label: 'Sonrisa Intensa (Genuina)',
+      emoji: '😊',
+      description: 'Sonrisa fuerte y auténtica con participación ocular',
+      confidence: Math.round(smileIntensity * 100)
+    };
+  }
+  // Duchenne clásico (AU06 + AU12 ambos activos)
+  else if (DuchenneSmile_mean > 0.3 && smileIntensity > 0.3) {
     return {
       type: 'duchenne',
       label: 'Sonrisa Duchenne (Genuina)',
@@ -244,23 +270,28 @@ export const interpretSmileType = (actionUnits) => {
       description: 'Sonrisa auténtica que involucra ojos y boca',
       confidence: Math.round(DuchenneSmile_mean * 100)
     };
-  } else if (AU12_mean > 0.5 && AU06_mean < 0.3) {
+  }
+  // Sonrisa social (AU12 solo, sin ojos)
+  else if (smileIntensity > 0.2 && AU06_mean < 0.2) {
     return {
       type: 'social',
-      label: 'Sonrisa Social (Forzada)',
+      label: 'Sonrisa Social',
       emoji: '🙂',
       description: 'Sonrisa de cortesía sin participación ocular',
-      confidence: Math.round(AU12_mean * 100)
+      confidence: Math.round(smileIntensity * 100)
     };
-  } else if (AU12_mean > 0.3) {
+  }
+  // Sonrisa leve
+  else if (smileIntensity > 0.15) {
     return {
       type: 'mild',
-      label: 'Sonrisa Leve',
+      label: 'Expresión Positiva',
       emoji: '😊',
       description: 'Expresión ligeramente positiva',
-      confidence: Math.round(AU12_mean * 100)
+      confidence: Math.round(smileIntensity * 100)
     };
-  } else {
+  }
+  else {
     return {
       type: 'none',
       label: 'Sin sonrisa detectada',
@@ -332,55 +363,55 @@ export const detectSubtleEmotions = (sessionData) => {
   const { facial, action_units, gaze } = sessionData.summary_metrics;
   const subtle = [];
   
-  // Tristeza sutil
-  if (action_units?.AU15_mean > 0.3 && action_units?.AU15_mean < 0.5) {
-    subtle.push({
-      type: 'sad_subtle',
-      emoji: '😔',
-      label: 'Tristeza sutil',
-      description: 'Ligera caída de comisuras, posible tristeza no expresada'
-    });
-  }
-  
-  // Tensión contenida
-  if (action_units?.AU04_mean > 0.4 && action_units?.AU12_mean > 0.3) {
-    subtle.push({
-      type: 'masked_tension',
-      emoji: '😬',
-      label: 'Tensión enmascarada',
-      description: 'Ceño fruncido con sonrisa, posible incomodidad oculta'
-    });
-  }
-  
-  // Ansiedad por parpadeo
-  if (facial?.blink_rate_per_minute > 30) {
-    subtle.push({
-      type: 'anxiety_blink',
-      emoji: '😰',
-      label: 'Parpadeo excesivo',
-      description: 'Alta frecuencia de parpadeo, posible ansiedad o fatiga'
-    });
-  }
-  
-  // Mirada evasiva
-  if (gaze?.aversion?.aversion_level === 'ALTA') {
-    subtle.push({
-      type: 'evasive_gaze',
-      emoji: '👀',
-      label: 'Mirada evasiva',
-      description: 'Cambios frecuentes de mirada, posible incomodidad social'
-    });
-  }
-  
-  // Sonrisa forzada
-  if (action_units?.AU12_mean > 0.6 && action_units?.AU06_mean < 0.2) {
-    subtle.push({
-      type: 'forced_smile',
-      emoji: '😅',
-      label: 'Sonrisa forzada',
-      description: 'Sonrisa sin participación ocular, posiblemente fingida'
-    });
-  }
+// Tristeza sutil
+if (action_units?.AU15_mean > 0.2 && action_units?.AU15_mean < 0.35) {
+  subtle.push({
+    type: 'sad_subtle',
+    emoji: '😔',
+    label: 'Tristeza sutil',
+    description: 'Ligera caída de comisuras, posible tristeza no expresada'
+  });
+}
+
+// Tensión contenida
+if (action_units?.AU04_mean > 0.25 && action_units?.AU12_mean > 0.2) {
+  subtle.push({
+    type: 'masked_tension',
+    emoji: '😬',
+    label: 'Tensión enmascarada',
+    description: 'Ceño fruncido con sonrisa, posible incomodidad oculta'
+  });
+}
+
+// Ansiedad por parpadeo
+if (facial?.blink_rate_per_minute > 28) {  // Antes: 30
+  subtle.push({
+    type: 'anxiety_blink',
+    emoji: '😰',
+    label: 'Parpadeo excesivo',
+    description: 'Alta frecuencia de parpadeo, posible ansiedad o fatiga'
+  });
+}
+
+// Mirada evasiva
+if (gaze?.aversion?.aversion_level === 'ALTA') {
+  subtle.push({
+    type: 'evasive_gaze',
+    emoji: '👀',
+    label: 'Mirada evasiva',
+    description: 'Cambios frecuentes de mirada, posible incomodidad social'
+  });
+}
+
+// Sonrisa forzada
+if (action_units?.AU12_mean > 0.4 && action_units?.AU06_mean < 0.2) {  // Antes: 0.6
+  subtle.push({
+    type: 'forced_smile',
+    emoji: '😅',
+    label: 'Sonrisa forzada',
+    description: 'Sonrisa sin participación ocular, posiblemente fingida'
+  });
+}
   
   return subtle;
 };
