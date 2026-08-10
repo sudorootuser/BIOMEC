@@ -8,7 +8,7 @@ import { saveCalibrationProfile } from "../utils/calibrationStorage";
 
 // ===== SISTEMA DE SONIDOS CON LIMPIEZA =====
 let audioContext = null;
-const pendingTimeouts = new Set(); // 🔒 Rastrear todos los timeouts de sonido
+const pendingTimeouts = new Set(); 
 
 const getAudioContext = () => {
   if (!audioContext) {

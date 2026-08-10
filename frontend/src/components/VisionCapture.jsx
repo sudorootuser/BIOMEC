@@ -81,14 +81,39 @@ const VisionCapture = () => {
   const [faceQuality, setFaceQuality] = useState({
     valid: false,
     reason: "Esperando detección...",
+    isLive: true,
+    liveReason: "",
   });
   const [showCalibration, setShowCalibration] = useState(false);
   const [isCalibrated, setIsCalibrated] = useState(hasCalibrationProfile());
   const [analysisMode, setAnalysisMode] = useState(ANALYSIS_MODES.BOTH);
-  const [deleteConfirm, setDeleteConfirm] = useState(null); // { type: 'all' | 'single', id }
+  const [cameraFacing, setCameraFacing] = useState("user");
+  const [captureStatus, setCaptureStatus] = useState("idle"); // "idle", "capturing", "stuck", "cancelled"
+  const invalidFramesCountRef = useRef(0);
+  const lastValidFrameTimeRef = useRef(0);
+  const captureTimeoutRef = useRef(null);
+  const [availableCameras, setAvailableCameras] = useState([]);
+  const [selectedCameraId, setSelectedCameraId] = useState(null);
+  const [deleteConfirm, setDeleteConfirm] = useState(null);
 
   const framesRef = useRef([]);
   const captureIntervalRef = useRef(null);
+
+  // 🔧 NUEVO: Refs para control robusto de captura
+  const captureStartTimeRef = useRef(0);
+  const captureEndTimeRef = useRef(0);
+  const lastValidMetricsRef = useRef(null);
+  const lostFramesCountRef = useRef(0);
+
+  // 🔧 NUEVO: Refs para detección de ser vivo
+  const microMovementSequenceRef = useRef([]);
+  const lastLandmarksRef = useRef(null);
+  const blinkDetectionWindowRef = useRef([]);
+  const isLiveDetectionRef = useRef({
+    isLive: true,
+    confidence: 0,
+    reason: "",
+  });
 
   const earSequenceRef = useRef([]);
   const headTiltSequenceRef = useRef([]);
@@ -103,16 +128,23 @@ const VisionCapture = () => {
   const symmetrySequenceRef = useRef([]);
   const symmetryRegionalRef = useRef([]);
   const bodyMetricsSequenceRef = useRef([]);
-  const captureStartTimeRef = useRef(0);
 
   const smoothersRef = useRef({
-    headTilt: new ExponentialSmoothing(0.6), // Más reactivo
-    forwardHead: new ExponentialSmoothing(0.6), // Más reactivo
+    headTilt: new ExponentialSmoothing(0.6),
+    forwardHead: new ExponentialSmoothing(0.6),
     smile: new ExponentialSmoothing(0.5),
     browTension: new ExponentialSmoothing(0.5),
     gazeX: new ExponentialSmoothing(0.4),
     gazeY: new ExponentialSmoothing(0.4),
     torsoLean: new ExponentialSmoothing(0.5),
+    leftWristX: new ExponentialSmoothing(0.3),
+    leftWristY: new ExponentialSmoothing(0.3),
+    rightWristX: new ExponentialSmoothing(0.3),
+    rightWristY: new ExponentialSmoothing(0.3),
+    leftElbowX: new ExponentialSmoothing(0.3),
+    leftElbowY: new ExponentialSmoothing(0.3),
+    rightElbowX: new ExponentialSmoothing(0.3),
+    rightElbowY: new ExponentialSmoothing(0.3),
   });
 
   const [liveMetrics, setLiveMetrics] = useState({
@@ -135,6 +167,32 @@ const VisionCapture = () => {
   useEffect(() => {
     liveMetricsRef.current = liveMetrics;
   }, [liveMetrics]);
+
+  // 🔧 NUEVO: Función para dibujar zona de captura óptima
+  const drawCaptureZone = (ctx, width, height) => {
+    const centerX = width / 2;
+    const centerY = height / 2;
+    const radiusX = width * 0.25;
+    const radiusY = height * 0.35;
+
+    ctx.save();
+    ctx.strokeStyle = isCapturing ? "#10b981" : "#667eea";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 5]);
+
+    ctx.beginPath();
+    ctx.ellipse(centerX, centerY, radiusX, radiusY, 0, 0, 2 * Math.PI);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(centerX - 20, centerY);
+    ctx.lineTo(centerX + 20, centerY);
+    ctx.moveTo(centerX, centerY - 20);
+    ctx.lineTo(centerX, centerY + 20);
+    ctx.stroke();
+
+    ctx.restore();
+  };
 
   // Cargar modelos face-api.js (solo si el modo incluye facial)
   useEffect(() => {
@@ -233,6 +291,10 @@ const VisionCapture = () => {
           const drawingUtils = drawingUtilsRef.current;
           const startTimeMs = performance.now();
 
+          if (analysisMode !== ANALYSIS_MODES.BODY) {
+            drawCaptureZone(ctx, canvas.width, canvas.height);
+          }
+
           let currentFaceMetrics = null;
           let currentPostureMetrics = null;
           let currentGazeMetrics = null;
@@ -256,7 +318,16 @@ const VisionCapture = () => {
             ) {
               const face = faceResults.faceLandmarks[0];
               const quality = validateFaceQuality(face);
-              setFaceQuality(quality);
+
+              // 🔧 NUEVO: Detectar si es un ser vivo
+              const faceMetrics = calculateAllFaceMetrics(face);
+              const liveDetection = detectLiveSubject(face, faceMetrics);
+
+              setFaceQuality({
+                ...quality,
+                isLive: liveDetection.isLive,
+                liveReason: liveDetection.reason,
+              });
 
               if (quality.valid) {
                 currentFaceMetrics = calculateAllFaceMetrics(face);
@@ -415,16 +486,22 @@ const VisionCapture = () => {
 
     initMediaPipe();
 
-    return () => {
-      isRunningRef.current = false;
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
-      if (faceLandmarkerRef.current) faceLandmarkerRef.current.close();
-      if (poseLandmarkerRef.current) poseLandmarkerRef.current.close();
-      faceLandmarkerRef.current = null;
-      poseLandmarkerRef.current = null;
-    };
+  return () => {
+    isRunningRef.current = false;
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+    }
+    if (faceLandmarkerRef.current) faceLandmarkerRef.current.close();
+    if (poseLandmarkerRef.current) poseLandmarkerRef.current.close();
+    faceLandmarkerRef.current = null;
+    poseLandmarkerRef.current = null;
+
+    // 🔧 NUEVO: Limpiar timeout de captura
+    if (captureTimeoutRef.current) {
+      clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+  };
   }, [analysisMode]);
 
   const captureFaceApiData = async () => {
@@ -432,19 +509,23 @@ const VisionCapture = () => {
     if (!webcamRef.current?.video || !modelsLoaded) return null;
 
     const video = webcamRef.current.video;
-    const detections = await faceapi
-      .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
-      .withFaceLandmarks()
-      .withFaceExpressions();
+    try {
+      const detections = await faceapi
+        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+        .withFaceLandmarks()
+        .withFaceExpressions();
 
-    if (detections) {
-      return {
-        expressions: detections.expressions,
-        landmarks: detections.landmarks.positions.map((p) => ({
-          x: p.x / video.videoWidth,
-          y: p.y / video.videoHeight,
-        })),
-      };
+      if (detections) {
+        return {
+          expressions: detections.expressions,
+          landmarks: detections.landmarks.positions.map((p) => ({
+            x: p.x / video.videoWidth,
+            y: p.y / video.videoHeight,
+          })),
+        };
+      }
+    } catch (error) {
+      console.warn("Error en face-api.js:", error);
     }
     return null;
   };
@@ -466,22 +547,50 @@ const VisionCapture = () => {
     const faceLandmarks = faceResults?.faceLandmarks?.[0] || [];
     const poseLandmarks = poseResults?.landmarks?.[0] || [];
 
+    // 🔧 NUEVO: Validar calidad antes de procesar
+    let qualityValid = false;
+    let liveDetection = { isLive: true, confidence: 0, reason: "" };
+
+    if (faceLandmarks.length > 0) {
+      const quality = validateFaceQuality(faceLandmarks);
+      qualityValid = quality.valid;
+
+      // 🔧 NUEVO: Detectar si es un ser vivo
+      if (qualityValid) {
+        const faceMetrics = calculateAllFaceMetrics(faceLandmarks);
+        liveDetection = detectLiveSubject(faceLandmarks, faceMetrics);
+
+        // Si no es un ser vivo, marcar como inválido
+        if (!liveDetection.isLive) {
+          qualityValid = false;
+        }
+      }
+    }
+
     const faceMetrics =
-      faceLandmarks.length > 0 ? calculateAllFaceMetrics(faceLandmarks) : null;
+      faceLandmarks.length > 0 && qualityValid
+        ? calculateAllFaceMetrics(faceLandmarks)
+        : null;
     const postureMetrics =
       poseLandmarks.length > 0
         ? calculateAllPostureMetrics(poseLandmarks)
         : null;
     const bodyMetrics =
-      poseLandmarks.length > 0 ? calculateAllBodyMetrics(poseLandmarks) : null;
+      poseLandmarks.length > 0 && analysisMode !== ANALYSIS_MODES.FACIAL
+        ? calculateAllBodyMetrics(poseLandmarks)
+        : null;
     const gazeMetrics =
-      faceLandmarks.length > 0
+      faceLandmarks.length > 0 && qualityValid
         ? calculateAllGazeMetrics(faceLandmarks, null)
         : null;
     const actionUnits =
-      faceLandmarks.length > 0 ? calculateActionUnits(faceLandmarks) : null;
+      faceLandmarks.length > 0 && qualityValid
+        ? calculateActionUnits(faceLandmarks)
+        : null;
     const symmetry =
-      faceLandmarks.length > 0 ? calculateFacialSymmetry(faceLandmarks) : null;
+      faceLandmarks.length > 0 && qualityValid
+        ? calculateFacialSymmetry(faceLandmarks)
+        : null;
 
     const rawData = {
       faceLandmarks,
@@ -495,22 +604,225 @@ const VisionCapture = () => {
       quality:
         faceLandmarks.length > 0
           ? validateFaceQuality(faceLandmarks)
-          : { valid: true },
+          : { valid: false },
+      liveDetection, // 🔧 NUEVO: Incluir detección de ser vivo
     };
 
     return applyCalibration(rawData);
+  };
+  // 🔧 NUEVO: Función para interpolar métricas cuando se pierde el rostro
+  const interpolateMetrics = () => {
+    if (!lastValidMetricsRef.current) return null;
+
+    const decay = 0.95;
+    const interpolated = { ...lastValidMetricsRef.current };
+
+    if (interpolated.faceMetrics) {
+      interpolated.faceMetrics.smile *= decay;
+      interpolated.faceMetrics.browTension *= decay;
+    }
+
+    return interpolated;
+  };
+
+  // 🔧 NUEVO: Función para cancelar captura
+  const cancelCapture = () => {
+    if (!isCapturingRef.current) return;
+
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+    setCaptureProgress(0);
+    setCaptureStatus("cancelled");
+
+    if (captureIntervalRef.current) {
+      clearInterval(captureIntervalRef.current);
+      captureIntervalRef.current = null;
+    }
+
+    if (captureTimeoutRef.current) {
+      clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+
+    framesRef.current = [];
+    console.log("⚠️ Captura cancelada por el usuario");
+  };
+
+  // 🔧 NUEVO: Función para verificar si la captura está atascada
+  const checkCaptureStuck = () => {
+    const now = performance.now();
+    const timeSinceLastValidFrame = now - lastValidFrameTimeRef.current;
+
+    // Si han pasado más de 3 segundos sin un frame válido
+    if (timeSinceLastValidFrame > 3000 && invalidFramesCountRef.current > 10) {
+      setCaptureStatus("stuck");
+      return true;
+    }
+
+    return false;
+  };
+
+  // 🔧 NUEVO: Función para detectar si es un ser vivo
+  const detectLiveSubject = (faceLandmarks, faceMetrics) => {
+    if (!faceLandmarks || faceLandmarks.length === 0) {
+      return { isLive: false, confidence: 0, reason: "No se detectó rostro" };
+    }
+
+    // 1. Detectar micro-movimientos (los seres vivos tienen micro-movimientos)
+    let microMovementScore = 0;
+    if (lastLandmarksRef.current) {
+      const movement = calculateMicroMovement(
+        lastLandmarksRef.current,
+        faceLandmarks,
+      );
+      microMovementSequenceRef.current.push(movement);
+
+      if (microMovementSequenceRef.current.length > 30) {
+        microMovementSequenceRef.current.shift();
+      }
+
+      // Calcular varianza de micro-movimientos
+      const avgMovement =
+        microMovementSequenceRef.current.reduce((a, b) => a + b, 0) /
+        microMovementSequenceRef.current.length;
+      microMovementScore = avgMovement;
+    }
+
+    lastLandmarksRef.current = faceLandmarks;
+
+    // 2. Detectar parpadeo (los seres vivos parpadean)
+    if (faceMetrics?.ear?.average) {
+      blinkDetectionWindowRef.current.push(faceMetrics.ear.average);
+
+      if (blinkDetectionWindowRef.current.length > 100) {
+        blinkDetectionWindowRef.current.shift();
+      }
+    }
+
+    const blinkCount = countBlinks(blinkDetectionWindowRef.current);
+    const hasBlinked = blinkCount > 0;
+
+    // 3. Analizar consistencia de landmarks
+    const consistencyScore = calculateLandmarkConsistency(faceLandmarks);
+
+    // 4. Decisión final
+    let isLive = true;
+    let confidence = 0.5;
+    let reason = "Análisis en progreso";
+
+    // Si no hay micro-movimientos, probablemente es un objeto
+    if (
+      microMovementScore < 0.001 &&
+      microMovementSequenceRef.current.length > 20
+    ) {
+      isLive = false;
+      confidence = 0.9;
+      reason = "Sin micro-movimientos detectados (posible objeto inanimado)";
+    }
+    // Si hay micro-movimientos pero no hay parpadeo, puede ser un objeto con movimiento
+    else if (
+      microMovementScore >= 0.001 &&
+      !hasBlinked &&
+      blinkDetectionWindowRef.current.length > 50
+    ) {
+      isLive = false;
+      confidence = 0.7;
+      reason =
+        "Movimiento detectado pero sin parpadeo (posible objeto en movimiento)";
+    }
+    // Si hay micro-movimientos y parpadeo, es un ser vivo
+    else if (microMovementScore >= 0.001 && hasBlinked) {
+      isLive = true;
+      confidence = 0.95;
+      reason = "Micro-movimientos y parpadeo detectados (ser vivo)";
+    }
+    // Si la consistencia es muy baja, puede ser un objeto
+    else if (consistencyScore < 0.5) {
+      isLive = false;
+      confidence = 0.8;
+      reason = "Landmarks inconsistentes (posible objeto)";
+    }
+
+    isLiveDetectionRef.current = { isLive, confidence, reason };
+    return { isLive, confidence, reason };
+  };
+
+  // 🔧 NUEVO: Calcular micro-movimientos entre frames
+  const calculateMicroMovement = (prevLandmarks, currentLandmarks) => {
+    if (!prevLandmarks || !currentLandmarks) return 0;
+
+    let totalMovement = 0;
+    const keyPoints = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // Puntos clave de la cara
+
+    for (const idx of keyPoints) {
+      if (prevLandmarks[idx] && currentLandmarks[idx]) {
+        const dx = currentLandmarks[idx].x - prevLandmarks[idx].x;
+        const dy = currentLandmarks[idx].y - prevLandmarks[idx].y;
+        totalMovement += Math.sqrt(dx * dx + dy * dy);
+      }
+    }
+
+    return totalMovement / keyPoints.length;
+  };
+
+  // 🔧 NUEVO: Calcular consistencia de landmarks
+  const calculateLandmarkConsistency = (landmarks) => {
+    if (!landmarks || landmarks.length === 0) return 0;
+
+    // Verificar que los puntos clave estén dentro de rangos esperados
+    const nose = landmarks[1];
+    const leftEye = landmarks[33];
+    const rightEye = landmarks[263];
+
+    if (!nose || !leftEye || !rightEye) return 0;
+
+    // Calcular distancia entre ojos (debe ser consistente)
+    const eyeDistance = Math.sqrt(
+      Math.pow(rightEye.x - leftEye.x, 2) + Math.pow(rightEye.y - leftEye.y, 2),
+    );
+
+    // Calcular distancia nariz-ojo
+    const noseEyeDistance = Math.sqrt(
+      Math.pow(nose.x - leftEye.x, 2) + Math.pow(nose.y - leftEye.y, 2),
+    );
+
+    // La proporción debe estar en un rango razonable
+    const ratio = noseEyeDistance / eyeDistance;
+
+    return ratio > 0.3 && ratio < 2.0 ? 1.0 : 0.3;
   };
 
   const startCapture = async () => {
     if (isCapturing) return;
 
-    // 🔒 Protección contra múltiples capturas simultáneas
     if (isCapturingRef.current || isCapturing) {
       console.warn("⚠️ Captura ya en progreso, ignorando...");
       return;
     }
 
-    // 🔒 Limpiar cualquier intervalo previo
+    // 🔧 NUEVO: Validación previa - verificar que hay un rostro válido
+    if (!faceQuality.valid) {
+      alert(
+        "⚠️ No se puede iniciar la captura\n\n" +
+          `Problema detectado: ${faceQuality.reason}\n\n` +
+          "Por favor:\n" +
+          "• Coloca tu rostro frente a la cámara\n" +
+          "• Asegúrate de tener buena iluminación\n" +
+          "• Mantén la cabeza en posición neutral",
+      );
+      return;
+    }
+
+    // 🔧 NUEVO: Validar que es un ser vivo
+    if (!faceQuality.isLive) {
+      alert(
+        "⚠️ No se puede iniciar la captura\n\n" +
+          `Problema detectado: ${faceQuality.liveReason}\n\n` +
+          "Este sistema requiere un sujeto vivo para el análisis biométrico.",
+      );
+      return;
+    }
+
     if (captureIntervalRef.current) {
       clearInterval(captureIntervalRef.current);
       captureIntervalRef.current = null;
@@ -519,7 +831,12 @@ const VisionCapture = () => {
     isCapturingRef.current = true;
     setIsCapturing(true);
     setCaptureProgress(0);
+    setCaptureStatus("capturing");
     framesRef.current = [];
+
+    // 🔧 NUEVO: Resetear contadores de frames inválidos
+    invalidFramesCountRef.current = 0;
+    lastValidFrameTimeRef.current = performance.now();
 
     earSequenceRef.current = [];
     headTiltSequenceRef.current = [];
@@ -536,30 +853,88 @@ const VisionCapture = () => {
     bodyMetricsSequenceRef.current = [];
     captureStartTimeRef.current = getTimestamp();
 
+    const startTime = performance.now();
+    const endTime = startTime + 10000;
+    captureStartTimeRef.current = startTime;
+    captureEndTimeRef.current = endTime;
+    lastValidMetricsRef.current = null;
+    lostFramesCountRef.current = 0;
+
     Object.values(smoothersRef.current).forEach((s) => s.reset());
 
-    const duration = 10000;
-    const interval = 100;
-    const totalFrames = duration / interval;
-    let frameCount = 0;
+    // 🔧 NUEVO: Timeout global de captura (máximo 15 segundos)
+    captureTimeoutRef.current = setTimeout(() => {
+      if (isCapturingRef.current) {
+        console.warn("⚠️ Timeout de captura alcanzado");
+        cancelCapture();
+        alert("⚠️ La captura fue cancelada por timeout. Intenta nuevamente.");
+      }
+    }, 15000);
 
-    captureIntervalRef.current = setInterval(async () => {
-      frameCount++;
-      setCaptureProgress((frameCount / totalFrames) * 100);
+    const captureFrame = async () => {
+      if (!isCapturingRef.current) return;
+
+      const now = performance.now();
+      const elapsed = now - startTime;
+      const progress = Math.min((elapsed / 10000) * 100, 100);
+
+      setCaptureProgress(progress);
+
+      // 🔧 NUEVO: Verificar si la captura está atascada
+      if (checkCaptureStuck()) {
+        cancelCapture();
+        alert(
+          "⚠️ Captura cancelada automáticamente\n\n" +
+            "No se detectó un rostro válido durante la captura.\n\n" +
+            "Recomendaciones:\n" +
+            "• Mantén el rostro dentro de la zona de captura\n" +
+            "• Evita movimientos bruscos\n" +
+            "• Asegúrate de tener buena iluminación",
+        );
+        return;
+      }
+
+      if (now >= endTime) {
+        stopCapture();
+        return;
+      }
 
       const [mediapipeData, faceApiData] = await Promise.all([
         Promise.resolve(captureMediaPipeData()),
         captureFaceApiData(),
       ]);
 
-      if (mediapipeData) {
+      // 🔧 NUEVO: Contar frames inválidos
+      if (!mediapipeData || !mediapipeData.quality?.valid) {
+        invalidFramesCountRef.current++;
+        console.log(`⚠️ Frame inválido (${invalidFramesCountRef.current})`);
+      } else {
+        invalidFramesCountRef.current = 0;
+        lastValidFrameTimeRef.current = performance.now();
+      }
+
+      let dataToUse = mediapipeData;
+      if (!mediapipeData || !mediapipeData.quality?.valid) {
+        lostFramesCountRef.current++;
+        if (lostFramesCountRef.current <= 3 && lastValidMetricsRef.current) {
+          dataToUse = interpolateMetrics();
+          console.log(
+            `⚠️ Frame perdido interpolado (${lostFramesCountRef.current}/3)`,
+          );
+        }
+      } else {
+        lostFramesCountRef.current = 0;
+        lastValidMetricsRef.current = mediapipeData;
+      }
+
+      if (dataToUse) {
         const {
           faceMetrics,
           postureMetrics,
           actionUnits,
           symmetry,
           bodyMetrics,
-        } = mediapipeData;
+        } = dataToUse;
 
         if (faceMetrics) {
           earSequenceRef.current.push(faceMetrics.ear.average);
@@ -584,21 +959,19 @@ const VisionCapture = () => {
           symmetrySequenceRef.current.push(symmetry.global_score);
           if (symmetry.regional_scores) {
             symmetryRegionalRef.current.push(symmetry.regional_scores);
-          } else {
-            console.warn("⚠️ Frame sin regional_scores, symmetry:", symmetry);
           }
         }
         if (bodyMetrics) bodyMetricsSequenceRef.current.push(bodyMetrics);
 
-        if (mediapipeData.gazeMetrics?.iris_position?.right) {
+        if (dataToUse.gazeMetrics?.iris_position?.right) {
           irisSequenceRef.current.push({
             x:
-              (mediapipeData.gazeMetrics.iris_position.right.x +
-                mediapipeData.gazeMetrics.iris_position.left.x) /
+              (dataToUse.gazeMetrics.iris_position.right.x +
+                dataToUse.gazeMetrics.iris_position.left.x) /
               2,
             y:
-              (mediapipeData.gazeMetrics.iris_position.right.y +
-                mediapipeData.gazeMetrics.iris_position.left.y) /
+              (dataToUse.gazeMetrics.iris_position.right.y +
+                dataToUse.gazeMetrics.iris_position.left.y) /
               2,
           });
         }
@@ -618,37 +991,44 @@ const VisionCapture = () => {
         }));
       }
 
-      if (mediapipeData || faceApiData) {
+      if (dataToUse || faceApiData) {
         framesRef.current.push({
           timestamp: getTimestamp(),
-          frameNumber: frameCount,
-          mediapipe: mediapipeData,
+          frameNumber: framesRef.current.length + 1,
+          mediapipe: dataToUse,
           faceApi: faceApiData,
         });
       }
 
-      if (frameCount >= totalFrames) {
-        stopCapture();
+      if (isCapturingRef.current) {
+        setTimeout(captureFrame, 100);
       }
-    }, interval);
+    };
+
+    captureFrame();
   };
 
   const stopCapture = async () => {
-  // Evitar ejecuciones duplicadas
-  if (!isCapturingRef.current) {
-    console.warn("⚠️ stopCapture llamado sin captura activa");
-    return;
-  }
-  
-  isCapturingRef.current = false; 
-  
-  if (captureIntervalRef.current) {
-    clearInterval(captureIntervalRef.current);
-    captureIntervalRef.current = null;
-  }
-  
-  setIsCapturing(false);
-  setCaptureProgress(0);
+    if (!isCapturingRef.current) {
+      console.warn("⚠️ stopCapture llamado sin captura activa");
+      return;
+    }
+
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+    setCaptureProgress(100);
+    setCaptureStatus("idle");
+
+    if (captureIntervalRef.current) {
+      clearInterval(captureIntervalRef.current);
+      captureIntervalRef.current = null;
+    }
+
+    // 🔧 NUEVO: Limpiar timeout
+    if (captureTimeoutRef.current) {
+      clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
 
     const duration = getDuration(captureStartTimeRef.current);
     const summaryMetrics = calculateSummaryMetrics(duration);
@@ -668,7 +1048,8 @@ const VisionCapture = () => {
       alert(
         `✅ Captura completada\n\n` +
           `Modo: ${analysisMode === ANALYSIS_MODES.BOTH ? "Ambos" : analysisMode === ANALYSIS_MODES.FACIAL ? "Facial" : "Corporal"}\n` +
-          `Frames: ${framesRef.current.length}`,
+          `Frames: ${framesRef.current.length}\n` +
+          `Frames válidos: ${framesRef.current.filter((f) => f.mediapipe?.quality?.valid).length}`,
       );
 
       await loadSessions();
@@ -921,6 +1302,35 @@ const VisionCapture = () => {
     setSessions(allSessions);
   };
 
+  // 🔧 NUEVO: Detectar cámaras disponibles
+  useEffect(() => {
+    const detectCameras = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoDevices = devices.filter(
+          (device) => device.kind === "videoinput",
+        );
+        setAvailableCameras(videoDevices);
+
+        if (videoDevices.length > 0 && !selectedCameraId) {
+          setSelectedCameraId(videoDevices[0].deviceId);
+        }
+      } catch (error) {
+        console.warn("Error detectando cámaras:", error);
+      }
+    };
+
+    detectCameras();
+  }, []);
+
+  const switchCamera = () => {
+    setCameraFacing((prev) => (prev === "user" ? "environment" : "user"));
+  };
+
+  const handleCameraChange = (deviceId) => {
+    setSelectedCameraId(deviceId);
+  };
+
   useEffect(() => {
     loadSessions();
   }, []);
@@ -1016,15 +1426,33 @@ const VisionCapture = () => {
           textAlign: "center",
           padding: "8px",
           marginBottom: "15px",
-          background: faceQuality.valid ? "#dcfce7" : "#fee2e2",
-          color: faceQuality.valid ? "#166534" : "#991b1b",
+          background:
+            faceQuality.valid && faceQuality.isLive
+              ? "#dcfce7"
+              : faceQuality.valid && !faceQuality.isLive
+                ? "#fef3c7"
+                : "#fee2e2",
+          color:
+            faceQuality.valid && faceQuality.isLive
+              ? "#166534"
+              : faceQuality.valid && !faceQuality.isLive
+                ? "#92400e"
+                : "#991b1b",
           borderRadius: "8px",
           fontWeight: "bold",
           fontSize: "14px",
         }}
       >
-        {faceQuality.valid ? "✅ " : "⚠️ "}
-        {faceQuality.reason}
+        {faceQuality.valid && faceQuality.isLive
+          ? "✅ "
+          : faceQuality.valid && !faceQuality.isLive
+            ? "⚠️ "
+            : "❌ "}
+        {faceQuality.valid && faceQuality.isLive
+          ? faceQuality.reason
+          : faceQuality.valid && !faceQuality.isLive
+            ? faceQuality.liveReason
+            : faceQuality.reason}
         {faceQuality.confidence &&
           ` (Confianza: ${(faceQuality.confidence * 100).toFixed(0)}%)`}
       </div>
@@ -1044,8 +1472,16 @@ const VisionCapture = () => {
         <Webcam
           ref={webcamRef}
           audio={false}
-          mirrored={true}
+          mirrored={cameraFacing === "user"}
           style={{ width: "100%", display: "block" }}
+          videoConstraints={{
+            deviceId: selectedCameraId
+              ? { exact: selectedCameraId }
+              : undefined,
+            facingMode: cameraFacing,
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          }}
         />
         <canvas
           ref={canvasRef}
@@ -1216,7 +1652,7 @@ const VisionCapture = () => {
               fontWeight: "bold",
             }}
           >
-            Cargando modelos de IA...
+            Cargando modelos de visión por computadora...
           </div>
         )}
       </div>
@@ -1280,11 +1716,90 @@ const VisionCapture = () => {
         </div>
       )}
 
+      {/* 🔧 NUEVO: Selector de cámara */}
+      <div
+        style={{
+          display: "flex",
+          gap: "10px",
+          justifyContent: "center",
+          marginBottom: "15px",
+        }}
+      >
+        <button
+          onClick={switchCamera}
+          style={{
+            padding: "10px 20px",
+            background: "#667eea",
+            color: "white",
+            border: "none",
+            borderRadius: "8px",
+            cursor: "pointer",
+            fontSize: "14px",
+            fontWeight: "bold",
+          }}
+        >
+          🔄 Cambiar a Cámara {cameraFacing === "user" ? "Trasera" : "Frontal"}
+        </button>
+
+        {availableCameras.length > 1 && (
+          <select
+            value={selectedCameraId || ""}
+            onChange={(e) => handleCameraChange(e.target.value)}
+            style={{
+              padding: "10px",
+              borderRadius: "8px",
+              border: "1px solid #e2e8f0",
+              fontSize: "14px",
+            }}
+          >
+            {availableCameras.map((camera, index) => (
+              <option key={camera.deviceId} value={camera.deviceId}>
+                Cámara {index + 1}{" "}
+                {camera.label || `(ID: ${camera.deviceId.substring(0, 8)}...)`}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
       {/* Botón de captura */}
       <div style={{ textAlign: "center", marginTop: "20px" }}>
+        {/* 🔧 NUEVO: Mostrar estado de captura */}
+        {captureStatus === "stuck" && (
+          <div
+            style={{
+              padding: "12px",
+              marginBottom: "10px",
+              background: "#fef3c7",
+              color: "#92400e",
+              borderRadius: "8px",
+              fontWeight: "bold",
+              fontSize: "14px",
+            }}
+          >
+            ⚠️ Captura atascada - No se detecta rostro válido
+          </div>
+        )}
+
+        {captureStatus === "cancelled" && (
+          <div
+            style={{
+              padding: "12px",
+              marginBottom: "10px",
+              background: "#fee2e2",
+              color: "#991b1b",
+              borderRadius: "8px",
+              fontWeight: "bold",
+              fontSize: "14px",
+            }}
+          >
+            ❌ Captura cancelada
+          </div>
+        )}
+
         <button
-          onClick={startCapture}
-          disabled={isCapturing || !modelsLoaded}
+          onClick={isCapturing ? cancelCapture : startCapture}
+          disabled={!modelsLoaded}
           style={{
             padding: "14px 28px",
             fontSize: "16px",
@@ -1293,7 +1808,9 @@ const VisionCapture = () => {
               ? "#dc2626"
               : !modelsLoaded
                 ? "#94a3b8"
-                : "#0f172a",
+                : captureStatus === "stuck"
+                  ? "#f59e0b"
+                  : "#0f172a",
             color: "white",
             border: "none",
             borderRadius: "8px",
@@ -1302,11 +1819,27 @@ const VisionCapture = () => {
           }}
         >
           {isCapturing
-            ? `🔴 Capturando... ${captureProgress.toFixed(0)}%`
+            ? `🔴 Capturando... ${captureProgress.toFixed(0)}% (Click para cancelar)`
             : !modelsLoaded
-              ? "Cargando modelos..."
-              : `📷 Iniciar Captura ${modeConfig[analysisMode].label} (10 seg)`}
+              ? "Cargando modelos de visión por computadora..."
+              : captureStatus === "stuck"
+                ? "⚠️ Reintentar captura"
+                : `📷 Iniciar Captura ${modeConfig[analysisMode].label} (10 seg)`}
         </button>
+
+        {/* 🔧 NUEVO: Mostrar contador de frames inválidos durante captura */}
+        {isCapturing && invalidFramesCountRef.current > 5 && (
+          <div
+            style={{
+              marginTop: "10px",
+              fontSize: "12px",
+              color: "#dc2626",
+              fontWeight: "bold",
+            }}
+          >
+            ⚠️ {invalidFramesCountRef.current} frames sin detección válida
+          </div>
+        )}
       </div>
 
       {/* Historial */}
@@ -1545,7 +2078,7 @@ const CalibrationWizardLoader = ({ onClose, onComplete }) => {
       const fl = await FaceLandmarker.createFromOptions(filesetResolver, {
         baseOptions: {
           modelAssetPath:
-            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
           delegate: "GPU",
         },
         runningMode: "VIDEO",

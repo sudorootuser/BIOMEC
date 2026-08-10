@@ -1700,7 +1700,7 @@ const SessionDashboard = ({ session, onClose }) => {
           }}
         >
           <h3 style={{ marginTop: 0, color: "#075985" }}>
-            💡 Recomendaciones Clínicas
+            💡 Recomendaciones inferidas
           </h3>
           <ul
             style={{
