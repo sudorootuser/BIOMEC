@@ -63,6 +63,31 @@ const ANALYSIS_MODES = {
 };
 
 const VisionCapture = () => {
+  // 🔧 NUEVO: Estilos CSS para overlays flotantes
+  const overlayStyles = `
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes fadeOut {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateX(20px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+`;
+
+  useEffect(() => {
+    if (!document.getElementById("biomecai-overlay-styles")) {
+      const style = document.createElement("style");
+      style.id = "biomecai-overlay-styles";
+      style.textContent = overlayStyles;
+      document.head.appendChild(style);
+    }
+  }, []);
+
   const webcamRef = useRef(null);
   const canvasRef = useRef(null);
 
@@ -88,7 +113,26 @@ const VisionCapture = () => {
   const [isCalibrated, setIsCalibrated] = useState(hasCalibrationProfile());
   const [analysisMode, setAnalysisMode] = useState(ANALYSIS_MODES.BOTH);
   const [cameraFacing, setCameraFacing] = useState("user");
-  const [captureStatus, setCaptureStatus] = useState("idle"); // "idle", "capturing", "stuck", "cancelled"
+  const [captureStatus, setCaptureStatus] = useState("idle");
+
+  // 🔧 NUEVO: Toast para notificaciones temporales
+  const [toast, setToast] = useState(null); // { type: 'info'|'success'|'warning'|'error', message: '' }
+  const toastTimeoutRef = useRef(null);
+
+  // 🔧 NUEVO: Función para mostrar toast
+  const showToast = (type, message, duration = 3000) => {
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+
+    setToast({ type, message });
+
+    toastTimeoutRef.current = setTimeout(() => {
+      setToast(null);
+    }, duration);
+  };
+
+  const [cameraStatus, setCameraStatus] = useState("initializing"); // "initializing", "active", "error", "no_video"
+  const [lastFrameTime, setLastFrameTime] = useState(0);
+  const cameraErrorTimeoutRef = useRef(null);
   const invalidFramesCountRef = useRef(0);
   const lastValidFrameTimeRef = useRef(0);
   const captureTimeoutRef = useRef(null);
@@ -270,10 +314,32 @@ const VisionCapture = () => {
           const video = webcamRef.current?.video;
           const canvas = canvasRef.current;
 
+          // 🔧 NUEVO: Verificar que la cámara está funcionando
           if (!video || !canvas || video.readyState < 2) {
+            setCameraStatus("no_video");
+
+            // Si no hay video después de 5 segundos, mostrar error
+            if (!cameraErrorTimeoutRef.current) {
+              cameraErrorTimeoutRef.current = setTimeout(() => {
+                setCameraStatus("error");
+                console.warn(
+                  "⚠️ No se detectó señal de video después de 5 segundos",
+                );
+              }, 5000);
+            }
+
             animationFrameRef.current = requestAnimationFrame(detectLoop);
             return;
           }
+
+          // 🔧 NUEVO: Si hay video, limpiar timeout de error
+          if (cameraErrorTimeoutRef.current) {
+            clearTimeout(cameraErrorTimeoutRef.current);
+            cameraErrorTimeoutRef.current = null;
+          }
+
+          setCameraStatus("active");
+          setLastFrameTime(performance.now());
 
           const ctx = canvas.getContext("2d");
 
@@ -486,22 +552,22 @@ const VisionCapture = () => {
 
     initMediaPipe();
 
-  return () => {
-    isRunningRef.current = false;
-    if (animationFrameRef.current) {
-      cancelAnimationFrame(animationFrameRef.current);
-    }
-    if (faceLandmarkerRef.current) faceLandmarkerRef.current.close();
-    if (poseLandmarkerRef.current) poseLandmarkerRef.current.close();
-    faceLandmarkerRef.current = null;
-    poseLandmarkerRef.current = null;
+    return () => {
+      isRunningRef.current = false;
+      if (animationFrameRef.current) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+      if (faceLandmarkerRef.current) faceLandmarkerRef.current.close();
+      if (poseLandmarkerRef.current) poseLandmarkerRef.current.close();
+      faceLandmarkerRef.current = null;
+      poseLandmarkerRef.current = null;
 
-    // 🔧 NUEVO: Limpiar timeout de captura
-    if (captureTimeoutRef.current) {
-      clearTimeout(captureTimeoutRef.current);
-      captureTimeoutRef.current = null;
-    }
-  };
+      // 🔧 NUEVO: Limpiar timeout de captura
+      if (captureTimeoutRef.current) {
+        clearTimeout(captureTimeoutRef.current);
+        captureTimeoutRef.current = null;
+      }
+    };
   }, [analysisMode]);
 
   const captureFaceApiData = async () => {
@@ -662,13 +728,40 @@ const VisionCapture = () => {
     return false;
   };
 
-  // 🔧 NUEVO: Función para detectar si es un ser vivo
+  //  NUEVO: Función mejorada para detectar si es un ser vivo
   const detectLiveSubject = (faceLandmarks, faceMetrics) => {
     if (!faceLandmarks || faceLandmarks.length === 0) {
-      return { isLive: false, confidence: 0, reason: "No se detectó rostro" };
+      const timeSinceLastFrame = performance.now() - lastFrameTime;
+
+      if (timeSinceLastFrame > 2000) {
+        return {
+          isLive: false,
+          confidence: 0,
+          reason:
+            "⚠️ Cámara no está enviando video. Verifica que la cámara esté funcionando.",
+        };
+      }
+
+      return {
+        isLive: false,
+        confidence: 0,
+        reason: "❌ No se detectó rostro. Coloca tu rostro frente a la cámara.",
+      };
     }
 
-    // 1. Detectar micro-movimientos (los seres vivos tienen micro-movimientos)
+    // 1. 🔧 MEJORADO: Detectar parpadeo (INDICADOR PRINCIPAL de ser vivo)
+    if (faceMetrics?.ear?.average) {
+      blinkDetectionWindowRef.current.push(faceMetrics.ear.average);
+
+      if (blinkDetectionWindowRef.current.length > 150) {
+        blinkDetectionWindowRef.current.shift();
+      }
+    }
+
+    const blinkCount = countBlinksEnhanced(blinkDetectionWindowRef.current);
+    const hasBlinked = blinkCount > 0;
+
+    // 2. 🔧 MEJORADO: Detectar micro-movimientos con umbral más bajo
     let microMovementScore = 0;
     if (lastLandmarksRef.current) {
       const movement = calculateMicroMovement(
@@ -677,88 +770,129 @@ const VisionCapture = () => {
       );
       microMovementSequenceRef.current.push(movement);
 
-      if (microMovementSequenceRef.current.length > 30) {
+      if (microMovementSequenceRef.current.length > 60) {
         microMovementSequenceRef.current.shift();
       }
 
-      // Calcular varianza de micro-movimientos
-      const avgMovement =
-        microMovementSequenceRef.current.reduce((a, b) => a + b, 0) /
-        microMovementSequenceRef.current.length;
-      microMovementScore = avgMovement;
+      if (microMovementSequenceRef.current.length > 0) {
+        const avgMovement =
+          microMovementSequenceRef.current.reduce((a, b) => a + b, 0) /
+          microMovementSequenceRef.current.length;
+        microMovementScore = avgMovement;
+      }
     }
 
     lastLandmarksRef.current = faceLandmarks;
 
-    // 2. Detectar parpadeo (los seres vivos parpadean)
-    if (faceMetrics?.ear?.average) {
-      blinkDetectionWindowRef.current.push(faceMetrics.ear.average);
-
-      if (blinkDetectionWindowRef.current.length > 100) {
-        blinkDetectionWindowRef.current.shift();
-      }
-    }
-
-    const blinkCount = countBlinks(blinkDetectionWindowRef.current);
-    const hasBlinked = blinkCount > 0;
-
     // 3. Analizar consistencia de landmarks
     const consistencyScore = calculateLandmarkConsistency(faceLandmarks);
 
-    // 4. Decisión final
+    // 4. 🔧 MEJORADO: Lógica de decisión priorizando parpadeo
     let isLive = true;
     let confidence = 0.5;
-    let reason = "Análisis en progreso";
+    let reason = "Analizando sujeto...";
 
-    // Si no hay micro-movimientos, probablemente es un objeto
-    if (
-      microMovementScore < 0.001 &&
-      microMovementSequenceRef.current.length > 20
-    ) {
-      isLive = false;
-      confidence = 0.9;
-      reason = "Sin micro-movimientos detectados (posible objeto inanimado)";
+    // 🔧 MEJORADO: No decidir hasta tener suficientes datos
+    if (blinkDetectionWindowRef.current.length < 30) {
+      return {
+        isLive: true,
+        confidence: 0.5,
+        reason: "Analizando sujeto... (esperando datos)",
+      };
     }
-    // Si hay micro-movimientos pero no hay parpadeo, puede ser un objeto con movimiento
-    else if (
-      microMovementScore >= 0.001 &&
-      !hasBlinked &&
-      blinkDetectionWindowRef.current.length > 50
-    ) {
-      isLive = false;
-      confidence = 0.7;
-      reason =
-        "Movimiento detectado pero sin parpadeo (posible objeto en movimiento)";
-    }
-    // Si hay micro-movimientos y parpadeo, es un ser vivo
-    else if (microMovementScore >= 0.001 && hasBlinked) {
+
+    // 🔧 MEJORADO: REGLA 1 - Si hay parpadeo, ES UN SER VIVO (sin importar micro-movimientos)
+    if (hasBlinked) {
       isLive = true;
       confidence = 0.95;
-      reason = "Micro-movimientos y parpadeo detectados (ser vivo)";
+      reason = "✅ Parpadeo detectado (ser vivo)";
+
+      // Si además hay micro-movimientos, confianza máxima
+      if (microMovementScore > 0.0005) {
+        confidence = 0.98;
+        reason = "✅ Parpadeo y micro-movimientos detectados (ser vivo)";
+      }
     }
-    // Si la consistencia es muy baja, puede ser un objeto
-    else if (consistencyScore < 0.5) {
+    // 🔧 MEJORADO: REGLA 2 - Si no hay parpadeo pero hay micro-movimientos, esperar más
+    else if (!hasBlinked && microMovementScore > 0.0005) {
+      isLive = true;
+      confidence = 0.7;
+      reason = "⏳ Micro-movimientos detectados, esperando parpadeo...";
+
+      // Si después de mucho tiempo no hay parpadeo, puede ser un objeto con movimiento
+      if (blinkDetectionWindowRef.current.length > 100) {
+        isLive = false;
+        confidence = 0.6;
+        reason =
+          "⚠️ Movimiento detectado pero sin parpadeo (posible objeto en movimiento)";
+      }
+    }
+    // 🔧 MEJORADO: REGLA 3 - Si no hay parpadeo ni micro-movimientos, esperar más tiempo
+    else if (!hasBlinked && microMovementScore <= 0.0005) {
+      isLive = true;
+      confidence = 0.5;
+      reason = "⏳ Analizando... (mantén la mirada a la cámara)";
+
+      // Solo marcar como objeto después de mucho tiempo sin evidencia
+      if (
+        blinkDetectionWindowRef.current.length > 120 &&
+        microMovementSequenceRef.current.length > 40
+      ) {
+        isLive = false;
+        confidence = 0.8;
+        reason =
+          "⚠️ Sin parpadeo ni micro-movimientos (posible objeto inanimado)";
+      }
+    }
+    // 🔧 MEJORADO: REGLA 4 - Si la consistencia es muy baja, puede ser un objeto
+    else if (consistencyScore < 0.3) {
       isLive = false;
-      confidence = 0.8;
-      reason = "Landmarks inconsistentes (posible objeto)";
+      confidence = 0.7;
+      reason = "⚠️ Landmarks inconsistentes (posible objeto)";
     }
 
     isLiveDetectionRef.current = { isLive, confidence, reason };
     return { isLive, confidence, reason };
   };
 
-  // 🔧 NUEVO: Calcular micro-movimientos entre frames
+  // 🔧 MEJORADO: Calcular micro-movimientos con más puntos clave
   const calculateMicroMovement = (prevLandmarks, currentLandmarks) => {
     if (!prevLandmarks || !currentLandmarks) return 0;
 
     let totalMovement = 0;
-    const keyPoints = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // Puntos clave de la cara
+    // 🔧 MEJORADO: Más puntos clave para mayor sensibilidad
+    const keyPoints = [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10, // Contorno facial
+      33,
+      133,
+      159,
+      145, // Ojo izquierdo
+      263,
+      362,
+      386,
+      374, // Ojo derecho
+      1,
+      2,
+      98,
+      327, // Nariz y boca
+    ];
 
     for (const idx of keyPoints) {
       if (prevLandmarks[idx] && currentLandmarks[idx]) {
         const dx = currentLandmarks[idx].x - prevLandmarks[idx].x;
         const dy = currentLandmarks[idx].y - prevLandmarks[idx].y;
-        totalMovement += Math.sqrt(dx * dx + dy * dy);
+        const dz = (currentLandmarks[idx].z || 0) - (prevLandmarks[idx].z || 0);
+        totalMovement += Math.sqrt(dx * dx + dy * dy + dz * dz);
       }
     }
 
@@ -792,6 +926,30 @@ const VisionCapture = () => {
     return ratio > 0.3 && ratio < 2.0 ? 1.0 : 0.3;
   };
 
+  // 🔧 MEJORADO: Contar parpadeos con histéresis
+  const countBlinksEnhanced = (earSequence) => {
+    if (!earSequence || earSequence.length === 0) return 0;
+
+    const BLINK_THRESHOLD = 0.21; // Umbral para considerar ojo cerrado
+    const OPEN_THRESHOLD = 0.25; // Umbral para considerar ojo abierto (histéresis)
+
+    let blinkCount = 0;
+    let isEyeClosed = false;
+
+    for (let i = 0; i < earSequence.length; i++) {
+      const ear = earSequence[i];
+
+      if (!isEyeClosed && ear < BLINK_THRESHOLD) {
+        isEyeClosed = true;
+      } else if (isEyeClosed && ear > OPEN_THRESHOLD) {
+        isEyeClosed = false;
+        blinkCount++;
+      }
+    }
+
+    return blinkCount;
+  };
+
   const startCapture = async () => {
     if (isCapturing) return;
 
@@ -800,16 +958,32 @@ const VisionCapture = () => {
       return;
     }
 
-    // 🔧 NUEVO: Validación previa - verificar que hay un rostro válido
-    if (!faceQuality.valid) {
+    // 🔧 NUEVO: Validar que la cámara está funcionando
+    if (cameraStatus !== "active") {
       alert(
         "⚠️ No se puede iniciar la captura\n\n" +
-          `Problema detectado: ${faceQuality.reason}\n\n` +
+          "Problema detectado: La cámara no está funcionando correctamente.\n\n" +
           "Por favor:\n" +
-          "• Coloca tu rostro frente a la cámara\n" +
-          "• Asegúrate de tener buena iluminación\n" +
-          "• Mantén la cabeza en posición neutral",
+          "• Verifica que la cámara esté conectada\n" +
+          "• Cambia a otra cámara disponible\n" +
+          "• Recarga la página si el problema persiste",
       );
+      return;
+    }
+
+    // 🔧 NUEVO: Validación previa - verificar que hay un rostro válido
+    if (!faceQuality.valid) {
+      showToast("warning", `No se puede iniciar: ${faceQuality.reason}`, 4000);
+      return;
+    }
+
+    if (!faceQuality.isLive) {
+      showToast("warning", faceQuality.liveReason, 4000);
+      return;
+    }
+
+    if (cameraStatus !== "active") {
+      showToast("error", "La cámara no está funcionando correctamente", 4000);
       return;
     }
 
@@ -1324,11 +1498,46 @@ const VisionCapture = () => {
   }, []);
 
   const switchCamera = () => {
+    // 🔧 NUEVO: Resetear estado de detección al cambiar de cámara
+    resetLiveDetection();
+
     setCameraFacing((prev) => (prev === "user" ? "environment" : "user"));
   };
 
   const handleCameraChange = (deviceId) => {
+    // 🔧 NUEVO: Resetear estado de detección al cambiar de cámara
+    resetLiveDetection();
+
     setSelectedCameraId(deviceId);
+  };
+
+  // 🔧 NUEVO: Función para resetear detección de ser vivo
+  const resetLiveDetection = () => {
+    microMovementSequenceRef.current = [];
+    blinkDetectionWindowRef.current = [];
+    lastLandmarksRef.current = null;
+    invalidFramesCountRef.current = 0;
+    lastValidFrameTimeRef.current = performance.now();
+
+    setFaceQuality({
+      valid: false,
+      reason: "Esperando detección...",
+      isLive: true,
+      liveReason: "",
+    });
+
+    setCameraStatus("initializing");
+
+    // Limpiar timeout de error de cámara
+    if (cameraErrorTimeoutRef.current) {
+      clearTimeout(cameraErrorTimeoutRef.current);
+      cameraErrorTimeoutRef.current = null;
+    }
+
+    if (cameraErrorTimeoutRef.current) {
+      clearTimeout(cameraErrorTimeoutRef.current);
+      cameraErrorTimeoutRef.current = null;
+    }
   };
 
   useEffect(() => {
@@ -1384,7 +1593,6 @@ const VisionCapture = () => {
           métrica
         </div>
       </div>
-
       {/* Segmented Control */}
       <div
         style={{
@@ -1419,49 +1627,13 @@ const VisionCapture = () => {
           </button>
         ))}
       </div>
-
-      {/* Indicador de calidad */}
-      <div
-        style={{
-          textAlign: "center",
-          padding: "8px",
-          marginBottom: "15px",
-          background:
-            faceQuality.valid && faceQuality.isLive
-              ? "#dcfce7"
-              : faceQuality.valid && !faceQuality.isLive
-                ? "#fef3c7"
-                : "#fee2e2",
-          color:
-            faceQuality.valid && faceQuality.isLive
-              ? "#166534"
-              : faceQuality.valid && !faceQuality.isLive
-                ? "#92400e"
-                : "#991b1b",
-          borderRadius: "8px",
-          fontWeight: "bold",
-          fontSize: "14px",
-        }}
-      >
-        {faceQuality.valid && faceQuality.isLive
-          ? "✅ "
-          : faceQuality.valid && !faceQuality.isLive
-            ? "⚠️ "
-            : "❌ "}
-        {faceQuality.valid && faceQuality.isLive
-          ? faceQuality.reason
-          : faceQuality.valid && !faceQuality.isLive
-            ? faceQuality.liveReason
-            : faceQuality.reason}
-        {faceQuality.confidence &&
-          ` (Confianza: ${(faceQuality.confidence * 100).toFixed(0)}%)`}
-      </div>
-
-      {/* Cámara */}
+      {/* Contenedor principal con cámara + panel lateral */}
+      {/* 🎥 Contenedor de cámara con overlays */}
       <div
         style={{
           position: "relative",
           width: "640px",
+          maxWidth: "100%",
           margin: "20px auto",
           borderRadius: "12px",
           overflow: "hidden",
@@ -1491,28 +1663,210 @@ const VisionCapture = () => {
             left: 0,
             width: "100%",
             height: "100%",
+            pointerEvents: "none",
           }}
         />
 
+        {/* 🔧 NUEVO: Overlay superior izquierdo - Estado de cámara */}
+        <div
+          style={{
+            position: "absolute",
+            top: "12px",
+            left: "12px",
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            padding: "6px 10px",
+            background:
+              cameraStatus === "active"
+                ? "rgba(16, 185, 129, 0.9)"
+                : cameraStatus === "initializing"
+                  ? "rgba(14, 165, 233, 0.9)"
+                  : "rgba(239, 68, 68, 0.9)",
+            color: "white",
+            borderRadius: "20px",
+            fontSize: "11px",
+            fontWeight: "bold",
+            backdropFilter: "blur(10px)",
+            animation: "fadeIn 0.3s ease-out",
+            zIndex: 10,
+          }}
+        >
+          <span>
+            {cameraStatus === "active"
+              ? "📹"
+              : cameraStatus === "initializing"
+                ? "⏳"
+                : "❌"}
+          </span>
+          <span>
+            {cameraStatus === "active"
+              ? "Cámara activa"
+              : cameraStatus === "initializing"
+                ? "Iniciando..."
+                : cameraStatus === "no_video"
+                  ? "Sin señal"
+                  : "Error"}
+          </span>
+        </div>
+
+        {/* 🔧 NUEVO: Overlay superior derecho - Calidad de detección (solo si hay problema) */}
+        {/* 🔧 MEJORADO: Overlay superior derecho - Calidad de detección */}
+        {(!faceQuality.valid || !faceQuality.isLive) && (
+          <div
+            style={{
+              position: "absolute",
+              top: "12px",
+              right: "12px",
+              minWidth: "200px",
+              maxWidth: "320px",
+              padding: "10px 14px",
+              background:
+                faceQuality.valid && !faceQuality.isLive
+                  ? "rgba(245, 158, 11, 0.95)"
+                  : "rgba(239, 68, 68, 0.95)",
+              color: "white",
+              borderRadius: "10px",
+              fontSize: "12px",
+              fontWeight: "bold",
+              backdropFilter: "blur(10px)",
+              boxShadow: "0 4px 12px rgba(0,0,0,0.3)",
+              animation: "slideIn 0.3s ease-out",
+              zIndex: 10,
+              lineHeight: "1.4",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+            }}
+          >
+            {/* Ícono + Texto principal (con salto de línea automático) */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "8px",
+                wordBreak: "break-word",
+              }}
+            >
+              <span style={{ fontSize: "16px", flexShrink: 0 }}>
+                {faceQuality.valid && !faceQuality.isLive ? "⚠️" : "❌"}
+              </span>
+              <span style={{ flex: 1 }}>
+                {faceQuality.valid && !faceQuality.isLive
+                  ? faceQuality.liveReason
+                  : faceQuality.reason}
+              </span>
+            </div>
+
+            {/* Confianza (línea separada, más pequeña) */}
+            {faceQuality.confidence && (
+              <div
+                style={{
+                  fontSize: "10px",
+                  opacity: 0.85,
+                  paddingTop: "4px",
+                  borderTop: "1px solid rgba(255,255,255,0.2)",
+                  fontWeight: "normal",
+                }}
+              >
+                Confianza: {(faceQuality.confidence * 100).toFixed(0)}%
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 🔧 NUEVO: Overlay inferior derecho - Contador de parpadeos */}
+        <div
+          style={{
+            position: "absolute",
+            bottom: "80px",
+            right: "12px",
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            padding: "6px 10px",
+            background:
+              countBlinksEnhanced(blinkDetectionWindowRef.current) > 0
+                ? "rgba(16, 185, 129, 0.9)"
+                : "rgba(100, 116, 139, 0.85)",
+            color: "white",
+            borderRadius: "20px",
+            fontSize: "11px",
+            fontWeight: "bold",
+            backdropFilter: "blur(10px)",
+            animation: "fadeIn 0.3s ease-out",
+            zIndex: 10,
+          }}
+        >
+          <span>👁️</span>
+          <span>
+            {countBlinksEnhanced(blinkDetectionWindowRef.current) > 0
+              ? `${countBlinksEnhanced(blinkDetectionWindowRef.current)} parpadeos`
+              : "Esperando parpadeo"}
+          </span>
+        </div>
+
+        {/* 🔧 NUEVO: Overlay de parpadeo detectado (actual) */}
         {liveMetrics.blinkDetected && analysisMode !== ANALYSIS_MODES.BODY && (
           <div
             style={{
               position: "absolute",
-              top: "10px",
-              right: "10px",
-              background: "#dc2626",
+              top: "50px",
+              right: "12px",
+              background: "rgba(220, 38, 38, 0.95)",
               color: "white",
               padding: "6px 12px",
               borderRadius: "6px",
               fontSize: "12px",
               fontWeight: "bold",
+              backdropFilter: "blur(10px)",
+              animation: "fadeIn 0.2s ease-out",
+              zIndex: 10,
             }}
           >
-            👁️ Parpadeo
+            👁️ Parpadeo detectado
           </div>
         )}
 
-        {/* Panel de métricas */}
+        {/* 🔧 NUEVO: Overlay de captura activa */}
+        {isCapturing && (
+          <div
+            style={{
+              position: "absolute",
+              top: "12px",
+              left: "50%",
+              transform: "translateX(-50%)",
+              padding: "8px 16px",
+              background:
+                captureStatus === "stuck"
+                  ? "rgba(245, 158, 11, 0.95)"
+                  : "rgba(220, 38, 38, 0.95)",
+              color: "white",
+              borderRadius: "20px",
+              fontSize: "13px",
+              fontWeight: "bold",
+              backdropFilter: "blur(10px)",
+              animation: "fadeIn 0.3s ease-out",
+              zIndex: 10,
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+            }}
+          >
+            <span
+              style={{
+                width: "8px",
+                height: "8px",
+                borderRadius: "50%",
+                background: "white",
+                animation: "fadeIn 1s infinite alternate",
+              }}
+            ></span>
+            <span>REC · {captureProgress.toFixed(0)}%</span>
+          </div>
+        )}
+
+        {/* Panel de métricas en vivo (se mantiene igual) */}
         <div
           style={{
             position: "absolute",
@@ -1525,6 +1879,7 @@ const VisionCapture = () => {
             borderRadius: "8px",
             fontSize: "11px",
             fontFamily: "monospace",
+            zIndex: 5,
           }}
         >
           {analysisMode === ANALYSIS_MODES.FACIAL && (
@@ -1559,7 +1914,6 @@ const VisionCapture = () => {
               </div>
             </div>
           )}
-
           {analysisMode === ANALYSIS_MODES.BODY && (
             <div
               style={{
@@ -1591,7 +1945,6 @@ const VisionCapture = () => {
               </div>
             </div>
           )}
-
           {analysisMode === ANALYSIS_MODES.BOTH && (
             <div
               style={{
@@ -1645,17 +1998,197 @@ const VisionCapture = () => {
               top: "50%",
               left: "50%",
               transform: "translate(-50%, -50%)",
-              background: "rgba(251, 191, 36, 0.9)",
+              background: "rgba(251, 191, 36, 0.95)",
               color: "#78350f",
-              padding: "12px 20px",
+              padding: "16px 24px",
               borderRadius: "8px",
               fontWeight: "bold",
+              zIndex: 15,
             }}
           >
-            Cargando modelos de visión por computadora...
+            Cargando modelos de visión...
           </div>
         )}
       </div>
+
+      {/* 🔧 NUEVO: Botones de control (centrados debajo de la cámara) */}
+      <div
+        style={{
+          maxWidth: "640px",
+          margin: "0 auto",
+          padding: "0 20px",
+        }}
+      >
+        {/* Fila 1: Selector de cámara + Calibración */}
+        <div
+          style={{
+            display: "flex",
+            gap: "10px",
+            marginBottom: "12px",
+            alignItems: "center",
+          }}
+        >
+          <button
+            onClick={switchCamera}
+            style={{
+              flex: 1,
+              padding: "10px 16px",
+              background: "#667eea",
+              color: "white",
+              border: "none",
+              borderRadius: "8px",
+              cursor: "pointer",
+              fontSize: "13px",
+              fontWeight: "bold",
+            }}
+          >
+            🔄 {cameraFacing === "user" ? "Cámara trasera" : "Cámara frontal"}
+          </button>
+
+          {analysisMode !== ANALYSIS_MODES.BODY && !isCalibrated && (
+            <button
+              onClick={() => setShowCalibration(true)}
+              style={{
+                flex: 1,
+                padding: "10px 16px",
+                background: "linear-gradient(135deg, #667eea 0%, #764ba2 100%)",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontSize: "13px",
+                fontWeight: "bold",
+                boxShadow: "0 2px 8px rgba(102, 126, 234, 0.4)",
+              }}
+            >
+              🎯 Calibrar Perfil
+            </button>
+          )}
+
+          {analysisMode !== ANALYSIS_MODES.BODY && isCalibrated && (
+            <button
+              onClick={handleRecalibrate}
+              style={{
+                padding: "10px 16px",
+                background: "#dcfce7",
+                color: "#166534",
+                border: "1px solid #86efac",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontSize: "12px",
+                fontWeight: "bold",
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+              }}
+            >
+              ✅ Calibrado
+            </button>
+          )}
+        </div>
+
+        {/* Fila 2: Botón principal de captura */}
+        <button
+          onClick={isCapturing ? cancelCapture : startCapture}
+          disabled={!modelsLoaded || cameraStatus !== "active"}
+          style={{
+            width: "100%",
+            padding: "14px 24px",
+            fontSize: "16px",
+            fontWeight: "bold",
+            background: isCapturing
+              ? "#dc2626"
+              : !modelsLoaded || cameraStatus !== "active"
+                ? "#94a3b8"
+                : "#0f172a",
+            color: "white",
+            border: "none",
+            borderRadius: "8px",
+            cursor:
+              isCapturing || !modelsLoaded || cameraStatus !== "active"
+                ? "not-allowed"
+                : "pointer",
+            transition: "all 0.2s ease",
+          }}
+        >
+          {isCapturing
+            ? `🔴 Detener Captura (${captureProgress.toFixed(0)}%)`
+            : !modelsLoaded
+              ? "Cargando modelos..."
+              : cameraStatus !== "active"
+                ? "⚠️ Esperando cámara..."
+                : `📷 Iniciar Captura ${modeConfig[analysisMode].label} (10 seg)`}
+        </button>
+
+        {/* Alertas compactas debajo del botón */}
+        {captureStatus === "stuck" && (
+          <div
+            style={{
+              marginTop: "10px",
+              padding: "10px",
+              background: "#fef3c7",
+              color: "#92400e",
+              borderRadius: "6px",
+              fontSize: "13px",
+              fontWeight: "bold",
+              textAlign: "center",
+            }}
+          >
+            ⚠️ No se detecta rostro válido. Ajusta tu posición.
+          </div>
+        )}
+
+        {captureStatus === "cancelled" && (
+          <div
+            style={{
+              marginTop: "10px",
+              padding: "10px",
+              background: "#fee2e2",
+              color: "#991b1b",
+              borderRadius: "6px",
+              fontSize: "13px",
+              fontWeight: "bold",
+              textAlign: "center",
+            }}
+          >
+            ❌ Captura cancelada
+          </div>
+        )}
+      </div>
+
+      {/* 🔧 NUEVO: Toast flotante para notificaciones importantes */}
+      {toast && (
+        <div
+          style={{
+            position: "fixed",
+            top: "20px",
+            right: "20px",
+            padding: "14px 20px",
+            background:
+              toast.type === "success"
+                ? "#10b981"
+                : toast.type === "error"
+                  ? "#dc2626"
+                  : toast.type === "warning"
+                    ? "#f59e0b"
+                    : "#3b82f6",
+            color: "white",
+            borderRadius: "8px",
+            boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
+            fontSize: "14px",
+            fontWeight: "bold",
+            zIndex: 5000,
+            animation: "slideIn 0.3s ease-out",
+            maxWidth: "350px",
+          }}
+        >
+          {toast.type === "success" && "✅ "}
+          {toast.type === "error" && "❌ "}
+          {toast.type === "warning" && "⚠️ "}
+          {toast.type === "info" && "ℹ️ "}
+          {toast.message}
+        </div>
+      )}
 
       {/* Calibración */}
       {analysisMode !== ANALYSIS_MODES.BODY && (
@@ -1715,7 +2248,6 @@ const VisionCapture = () => {
           )}
         </div>
       )}
-
       {/* 🔧 NUEVO: Selector de cámara */}
       <div
         style={{
@@ -1761,7 +2293,6 @@ const VisionCapture = () => {
           </select>
         )}
       </div>
-
       {/* Botón de captura */}
       <div style={{ textAlign: "center", marginTop: "20px" }}>
         {/* 🔧 NUEVO: Mostrar estado de captura */}
@@ -1841,7 +2372,6 @@ const VisionCapture = () => {
           </div>
         )}
       </div>
-
       {/* Historial */}
       {sessions.length > 0 && (
         <div style={{ marginTop: "40px" }}>
@@ -1967,7 +2497,6 @@ const VisionCapture = () => {
           </div>
         </div>
       )}
-
       {/* Modal de confirmación de eliminación */}
       {deleteConfirm && (
         <div
@@ -2043,14 +2572,12 @@ const VisionCapture = () => {
           </div>
         </div>
       )}
-
       {selectedSession && (
         <SessionDashboard
           session={selectedSession}
           onClose={() => setSelectedSession(null)}
         />
       )}
-
       {/* Import dinámico del wizard (solo se carga cuando se necesita) */}
       {showCalibration && (
         <CalibrationWizardLoader
@@ -2058,7 +2585,6 @@ const VisionCapture = () => {
           onComplete={handleCalibrationComplete}
         />
       )}
-
       {/* Botón flotante de ayuda */}
       <MetricLegend />
     </div>
