@@ -880,11 +880,11 @@ const VisionCapture = () => {
       263,
       362,
       386,
-      374, // Ojo derecho
+      374, 
       1,
       2,
       98,
-      327, // Nariz y boca
+      327, 
     ];
 
     for (const idx of keyPoints) {
